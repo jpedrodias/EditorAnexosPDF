@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Editor local para adicionar PDFs incorporados a um PDF existente.
+"""Editor e visualizador local de PDFs incorporados.
 
-Funcionamento:
-- abre um PDF principal;
-- mostra uma página de cada vez;
-- um duplo clique na página pede a escolha de outro PDF;
-- cria uma anotação PDF do tipo FileAttachment na posicao escolhida;
-- guarda uma nova cópia do PDF com o anexo incorporado.
+Funcionamento principal:
+- abre um PDF principal e mostra uma página de cada vez;
+- um duplo clique sobre um ícone FileAttachment abre o PDF incorporado
+  dentro da própria aplicação;
+- um duplo clique fora de um ícone pede a escolha de outro PDF e cria uma
+  anotação FileAttachment na posição escolhida;
+- permite guardar uma nova cópia do PDF principal e extrair uma cópia dos
+  PDFs incorporados.
 
-Dependencias:
+Dependências:
     python -m pip install PyMuPDF Pillow
 """
 
 from __future__ import annotations
 
-import io
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,24 +26,26 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 try:
     import pymupdf
-except ImportError as exc:  # pragma: no cover - apenas para arranque sem dependencia
+except ImportError as exc:  # pragma: no cover - apenas para arranque sem dependência
     raise SystemExit(
         "Falta o PyMuPDF. Instale com: python -m pip install PyMuPDF Pillow"
     ) from exc
 
 try:
     from PIL import Image, ImageTk
-except ImportError as exc:  # pragma: no cover - apenas para arranque sem dependencia
+except ImportError as exc:  # pragma: no cover - apenas para arranque sem dependência
     raise SystemExit(
         "Falta o Pillow. Instale com: python -m pip install PyMuPDF Pillow"
     ) from exc
 
 
-APP_NAME = "Editor de anexos PDF"
+APP_NAME = "Editor e visualizador de anexos PDF"
 SUPPORTED_ICONS = ("Paperclip", "PushPin", "Tag", "Graph")
 MIN_ZOOM = 0.25
 MAX_ZOOM = 5.0
 ZOOM_STEP = 1.20
+ANNOTATION_HIT_MARGIN = 3.5
+FILE_ATTACHMENT_TYPE = getattr(pymupdf, "PDF_ANNOT_FILE_ATTACHMENT", 17)
 
 
 @dataclass(frozen=True)
@@ -52,12 +55,525 @@ class AddedAttachment:
     filename: str
 
 
+@dataclass(frozen=True)
+class AttachmentRegion:
+    """Dados estáveis de uma anotação usados para deteção do clique."""
+
+    annotation_xref: int
+    rect: tuple[float, float, float, float]
+    filename: str
+    description: str
+
+
+@dataclass(frozen=True)
+class AttachmentPayload:
+    """Conteúdo extraído de uma anotação FileAttachment."""
+
+    data: bytes
+    filename: str
+    description: str
+
+
+def _safe_attachment_metadata(annotation: pymupdf.Annot) -> tuple[str, str]:
+    """Obtém nome e descrição, tolerando diferenças entre versões do PyMuPDF."""
+
+    try:
+        file_info = annotation.file_info or {}
+    except Exception:
+        file_info = {}
+
+    try:
+        annotation_info = annotation.info or {}
+    except Exception:
+        annotation_info = {}
+
+    filename = (
+        file_info.get("ufilename")
+        or file_info.get("filename")
+        or annotation_info.get("title")
+        or "anexo.pdf"
+    )
+    description = (
+        file_info.get("desc")
+        or file_info.get("description")
+        or annotation_info.get("subject")
+        or annotation_info.get("content")
+        or filename
+    )
+    return str(filename), str(description)
+
+
+def _collect_attachment_regions(page: pymupdf.Page) -> list[AttachmentRegion]:
+    """Recolhe as áreas das anotações FileAttachment da página."""
+
+    regions: list[AttachmentRegion] = []
+    annotations = page.annots(types=[FILE_ATTACHMENT_TYPE])
+    if annotations is None:
+        return regions
+
+    for annotation in annotations:
+        try:
+            rect = annotation.rect
+            filename, description = _safe_attachment_metadata(annotation)
+            regions.append(
+                AttachmentRegion(
+                    annotation_xref=annotation.xref,
+                    rect=(rect.x0, rect.y0, rect.x1, rect.y1),
+                    filename=filename,
+                    description=description,
+                )
+            )
+        except Exception:
+            # Uma anotação defeituosa não deve impedir a visualização da página.
+            continue
+
+    return regions
+
+
+def _find_attachment_region(
+    regions: list[AttachmentRegion],
+    display_x: float,
+    display_y: float,
+    derotation_matrix: pymupdf.Matrix,
+) -> Optional[AttachmentRegion]:
+    """Encontra a anotação existente sob um ponto da página apresentada."""
+
+    pdf_point = pymupdf.Point(display_x, display_y) * derotation_matrix
+    matches: list[tuple[float, AttachmentRegion]] = []
+
+    for region in regions:
+        rect = pymupdf.Rect(region.rect)
+        expanded = pymupdf.Rect(
+            rect.x0 - ANNOTATION_HIT_MARGIN,
+            rect.y0 - ANNOTATION_HIT_MARGIN,
+            rect.x1 + ANNOTATION_HIT_MARGIN,
+            rect.y1 + ANNOTATION_HIT_MARGIN,
+        )
+        if expanded.contains(pdf_point):
+            matches.append((max(rect.width * rect.height, 0.0), region))
+
+    if not matches:
+        return None
+
+    # Caso existam anotações sobrepostas, escolhe a de menor área.
+    matches.sort(key=lambda item: item[0])
+    return matches[0][1]
+
+
+def _extract_attachment(page: pymupdf.Page, annotation_xref: int) -> AttachmentPayload:
+    """Extrai os bytes e os metadados de uma anotação FileAttachment."""
+
+    annotation = page.load_annot(annotation_xref)
+    if annotation is None:
+        raise ValueError("A anotação deixou de existir.")
+    if annotation.type[0] != FILE_ATTACHMENT_TYPE:
+        raise ValueError("A anotação selecionada não contém um ficheiro incorporado.")
+
+    filename, description = _safe_attachment_metadata(annotation)
+    data = annotation.get_file()
+    if not data:
+        raise ValueError("O ficheiro incorporado está vazio.")
+
+    return AttachmentPayload(bytes(data), filename, description)
+
+
+def _open_pdf_document_from_bytes(
+    parent: tk.Misc,
+    data: bytes,
+    filename: str,
+) -> Optional[pymupdf.Document]:
+    """Abre um PDF em memória e pede palavra-passe quando necessário."""
+
+    try:
+        document = pymupdf.open(stream=data, filetype="pdf")
+    except Exception as exc:
+        messagebox.showerror(
+            "Não foi possível abrir o anexo",
+            f"O ficheiro incorporado não é um PDF válido ou está danificado.\n\n{exc}",
+            parent=parent,
+        )
+        return None
+
+    if not document.is_pdf or len(document) == 0:
+        document.close()
+        messagebox.showerror(
+            "PDF inválido",
+            "O ficheiro incorporado não contém um PDF válido com páginas.",
+            parent=parent,
+        )
+        return None
+
+    while document.needs_pass:
+        password = simpledialog.askstring(
+            "PDF incorporado protegido",
+            f"Introduza a palavra-passe de {filename}:",
+            parent=parent,
+            show="*",
+        )
+        if password is None:
+            document.close()
+            return None
+        if document.authenticate(password):
+            break
+        messagebox.showerror(
+            "Palavra-passe incorreta",
+            "A palavra-passe indicada não permite abrir o PDF incorporado.",
+            parent=parent,
+        )
+
+    return document
+
+
+def _save_attachment_copy(
+    parent: tk.Misc,
+    payload: AttachmentPayload,
+) -> bool:
+    """Guarda uma cópia local de um ficheiro incorporado."""
+
+    initial_name = Path(payload.filename).name or "anexo.pdf"
+    selected = filedialog.asksaveasfilename(
+        parent=parent,
+        title="Guardar cópia do ficheiro incorporado",
+        initialfile=initial_name,
+        defaultextension=Path(initial_name).suffix or ".pdf",
+        filetypes=(
+            ("Ficheiros PDF", "*.pdf"),
+            ("Todos os ficheiros", "*.*"),
+        ),
+    )
+    if not selected:
+        return False
+
+    try:
+        Path(selected).write_bytes(payload.data)
+        messagebox.showinfo(
+            "Cópia guardada",
+            f"O ficheiro incorporado foi guardado em:\n\n{selected}",
+            parent=parent,
+        )
+        return True
+    except Exception as exc:
+        messagebox.showerror(
+            "Erro ao guardar",
+            f"Não foi possível guardar a cópia do ficheiro incorporado.\n\n{exc}",
+            parent=parent,
+        )
+        return False
+
+
+def _open_attachment_payload(parent: tk.Misc, payload: AttachmentPayload) -> None:
+    """Abre um PDF incorporado no visualizador interno ou permite extraí-lo."""
+
+    document = _open_pdf_document_from_bytes(parent, payload.data, payload.filename)
+    if document is None:
+        should_save = messagebox.askyesno(
+            "Guardar o ficheiro incorporado?",
+            "Não foi possível visualizá-lo como PDF. Pretende guardar uma cópia local?",
+            parent=parent,
+        )
+        if should_save:
+            _save_attachment_copy(parent, payload)
+        return
+
+    EmbeddedPdfViewer(
+        master=parent,
+        document=document,
+        pdf_data=payload.data,
+        filename=payload.filename,
+        description=payload.description,
+    )
+
+
+class EmbeddedPdfViewer(tk.Toplevel):
+    """Visualizador interno para um PDF extraído de uma anotação."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        document: pymupdf.Document,
+        pdf_data: bytes,
+        filename: str,
+        description: str,
+    ) -> None:
+        super().__init__(master)
+        self.doc = document
+        self.pdf_data = bytes(pdf_data)
+        self.filename = Path(filename).name or "anexo.pdf"
+        self.description = description or self.filename
+        self.page_number = 0
+        self.zoom = 1.15
+        self.photo_image: Optional[ImageTk.PhotoImage] = None
+        self.rendered_width = 0
+        self.rendered_height = 0
+        self.derotation_matrix = pymupdf.Matrix(1, 0, 0, 1, 0, 0)
+        self.attachment_regions: list[AttachmentRegion] = []
+
+        self.page_text = tk.StringVar(value="")
+        self.zoom_text = tk.StringVar(value="115%")
+        self.status_text = tk.StringVar(
+            value="PDF incorporado aberto. Duplo clique noutro ícone para abrir um anexo interno."
+        )
+
+        self.title(f"PDF incorporado - {self.filename}")
+        self.geometry("1040x780")
+        self.minsize(700, 520)
+        self.transient(master)
+
+        self._build_ui()
+        self._bind_shortcuts()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after_idle(self.fit_width)
+
+    def _build_ui(self) -> None:
+        toolbar = ttk.Frame(self, padding=(8, 7))
+        toolbar.pack(side=tk.TOP, fill=tk.X)
+
+        ttk.Button(
+            toolbar,
+            text="Guardar cópia...",
+            command=self.save_copy,
+        ).pack(side=tk.LEFT)
+
+        ttk.Button(toolbar, text="Fechar", command=self._on_close).pack(
+            side=tk.LEFT, padx=(6, 12)
+        )
+
+        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(
+            side=tk.LEFT, fill=tk.Y, padx=(0, 12)
+        )
+
+        self.previous_button = ttk.Button(
+            toolbar, text="Página anterior", command=self.previous_page
+        )
+        self.previous_button.pack(side=tk.LEFT)
+
+        self.next_button = ttk.Button(
+            toolbar, text="Página seguinte", command=self.next_page
+        )
+        self.next_button.pack(side=tk.LEFT, padx=(6, 0))
+
+        ttk.Label(toolbar, textvariable=self.page_text, width=18, anchor=tk.CENTER).pack(
+            side=tk.LEFT, padx=(8, 12)
+        )
+
+        ttk.Button(toolbar, text="-", width=3, command=self.zoom_out).pack(side=tk.LEFT)
+        ttk.Label(toolbar, textvariable=self.zoom_text, width=7, anchor=tk.CENTER).pack(
+            side=tk.LEFT, padx=3
+        )
+        ttk.Button(toolbar, text="+", width=3, command=self.zoom_in).pack(side=tk.LEFT)
+        ttk.Button(toolbar, text="Ajustar largura", command=self.fit_width).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+
+        information = ttk.Frame(self, padding=(8, 0, 8, 7))
+        information.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(information, text="Ficheiro:").pack(side=tk.LEFT)
+        ttk.Label(information, text=self.filename).pack(side=tk.LEFT, padx=(5, 16))
+        ttk.Label(information, text="Descrição:").pack(side=tk.LEFT)
+        ttk.Label(information, text=self.description).pack(side=tk.LEFT, padx=(5, 0))
+
+        viewer = ttk.Frame(self)
+        viewer.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        viewer.rowconfigure(0, weight=1)
+        viewer.columnconfigure(0, weight=1)
+
+        self.canvas = tk.Canvas(viewer, background="#666666", highlightthickness=0)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+
+        vertical_scroll = ttk.Scrollbar(viewer, orient=tk.VERTICAL, command=self.canvas.yview)
+        vertical_scroll.grid(row=0, column=1, sticky="ns")
+        horizontal_scroll = ttk.Scrollbar(
+            viewer, orient=tk.HORIZONTAL, command=self.canvas.xview
+        )
+        horizontal_scroll.grid(row=1, column=0, sticky="ew")
+        self.canvas.configure(
+            yscrollcommand=vertical_scroll.set,
+            xscrollcommand=horizontal_scroll.set,
+        )
+
+        self.canvas.bind("<Double-Button-1>", self._on_double_click)
+        self.canvas.bind("<Motion>", self._on_mouse_move)
+        self.canvas.bind("<Leave>", self._on_mouse_leave)
+        self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
+        self.canvas.bind("<Button-4>", self._on_mouse_wheel_linux)
+        self.canvas.bind("<Button-5>", self._on_mouse_wheel_linux)
+
+        ttk.Label(
+            self,
+            textvariable=self.status_text,
+            padding=(8, 5),
+            relief=tk.SUNKEN,
+            anchor=tk.W,
+        ).pack(side=tk.BOTTOM, fill=tk.X)
+
+    def _bind_shortcuts(self) -> None:
+        self.bind("<Control-s>", lambda _event: self.save_copy())
+        self.bind("<Prior>", lambda _event: self.previous_page())
+        self.bind("<Next>", lambda _event: self.next_page())
+        self.bind("<Control-plus>", lambda _event: self.zoom_in())
+        self.bind("<Control-equal>", lambda _event: self.zoom_in())
+        self.bind("<Control-minus>", lambda _event: self.zoom_out())
+        self.bind("<Escape>", lambda _event: self._on_close())
+
+    def _update_controls(self) -> None:
+        self.previous_button.configure(
+            state=tk.NORMAL if self.page_number > 0 else tk.DISABLED
+        )
+        self.next_button.configure(
+            state=tk.NORMAL if self.page_number < len(self.doc) - 1 else tk.DISABLED
+        )
+
+    def _render_current_page(self) -> None:
+        try:
+            page = self.doc.load_page(self.page_number)
+            pixmap = page.get_pixmap(
+                matrix=pymupdf.Matrix(self.zoom, self.zoom),
+                alpha=False,
+                annots=True,
+            )
+            image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+            self.photo_image = ImageTk.PhotoImage(image)
+
+            self.rendered_width = pixmap.width
+            self.rendered_height = pixmap.height
+            self.derotation_matrix = pymupdf.Matrix(page.derotation_matrix)
+            self.attachment_regions = _collect_attachment_regions(page)
+
+            self.canvas.delete("all")
+            self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo_image)
+            self.canvas.configure(
+                scrollregion=(0, 0, self.rendered_width, self.rendered_height)
+            )
+            self.canvas.xview_moveto(0)
+            self.canvas.yview_moveto(0)
+
+            self.page_text.set(f"Página {self.page_number + 1} de {len(self.doc)}")
+            self.zoom_text.set(f"{round(self.zoom * 100)}%")
+            self._update_controls()
+        except Exception as exc:
+            messagebox.showerror(
+                "Erro de visualização",
+                f"Não foi possível mostrar esta página do PDF incorporado.\n\n{exc}",
+                parent=self,
+            )
+
+    def _canvas_position(self, event: tk.Event) -> tuple[float, float]:
+        return (
+            float(self.canvas.canvasx(event.x)),
+            float(self.canvas.canvasy(event.y)),
+        )
+
+    def _region_at_canvas_position(
+        self, canvas_x: float, canvas_y: float
+    ) -> Optional[AttachmentRegion]:
+        if not (
+            0 <= canvas_x < self.rendered_width
+            and 0 <= canvas_y < self.rendered_height
+        ):
+            return None
+        return _find_attachment_region(
+            self.attachment_regions,
+            canvas_x / self.zoom,
+            canvas_y / self.zoom,
+            self.derotation_matrix,
+        )
+
+    def _on_double_click(self, event: tk.Event) -> None:
+        canvas_x, canvas_y = self._canvas_position(event)
+        region = self._region_at_canvas_position(canvas_x, canvas_y)
+        if region is None:
+            self.status_text.set(
+                "Neste visualizador, o duplo clique só abre ícones de anexos existentes."
+            )
+            return
+
+        try:
+            page = self.doc.load_page(self.page_number)
+            payload = _extract_attachment(page, region.annotation_xref)
+            self.status_text.set(f"A abrir o PDF incorporado: {payload.filename}")
+            _open_attachment_payload(self, payload)
+        except Exception as exc:
+            messagebox.showerror(
+                "Erro ao abrir o anexo",
+                f"Não foi possível extrair o ficheiro incorporado.\n\n{exc}",
+                parent=self,
+            )
+
+    def _on_mouse_move(self, event: tk.Event) -> None:
+        canvas_x, canvas_y = self._canvas_position(event)
+        region = self._region_at_canvas_position(canvas_x, canvas_y)
+        if region is None:
+            self.canvas.configure(cursor="")
+            return
+        self.canvas.configure(cursor="hand2")
+        self.status_text.set(
+            f"Duplo clique para abrir o ficheiro incorporado: {region.filename}"
+        )
+
+    def _on_mouse_leave(self, _event: tk.Event) -> None:
+        self.canvas.configure(cursor="")
+
+    def save_copy(self) -> None:
+        _save_attachment_copy(
+            self,
+            AttachmentPayload(self.pdf_data, self.filename, self.description),
+        )
+
+    def previous_page(self) -> None:
+        if self.page_number <= 0:
+            return
+        self.page_number -= 1
+        self._render_current_page()
+
+    def next_page(self) -> None:
+        if self.page_number >= len(self.doc) - 1:
+            return
+        self.page_number += 1
+        self._render_current_page()
+
+    def zoom_in(self) -> None:
+        self.zoom = min(MAX_ZOOM, self.zoom * ZOOM_STEP)
+        self._render_current_page()
+
+    def zoom_out(self) -> None:
+        self.zoom = max(MIN_ZOOM, self.zoom / ZOOM_STEP)
+        self._render_current_page()
+
+    def fit_width(self) -> None:
+        self.update_idletasks()
+        page = self.doc.load_page(self.page_number)
+        available_width = max(200, self.canvas.winfo_width() - 20)
+        self.zoom = min(MAX_ZOOM, max(MIN_ZOOM, available_width / page.rect.width))
+        self._render_current_page()
+
+    def _on_mouse_wheel(self, event: tk.Event) -> None:
+        if event.state & 0x0004:
+            if event.delta > 0:
+                self.zoom_in()
+            elif event.delta < 0:
+                self.zoom_out()
+            return
+        self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    def _on_mouse_wheel_linux(self, event: tk.Event) -> None:
+        if event.num == 4:
+            self.canvas.yview_scroll(-1, "units")
+        elif event.num == 5:
+            self.canvas.yview_scroll(1, "units")
+
+    def _on_close(self) -> None:
+        try:
+            self.doc.close()
+        finally:
+            self.destroy()
+
+
 class PdfAttachmentEditor(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_NAME)
-        self.geometry("1120x820")
-        self.minsize(760, 560)
+        self.geometry("1180x840")
+        self.minsize(780, 580)
 
         self.doc: Optional[pymupdf.Document] = None
         self.source_path: Optional[Path] = None
@@ -68,12 +584,17 @@ class PdfAttachmentEditor(tk.Tk):
         self.photo_image: Optional[ImageTk.PhotoImage] = None
         self.rendered_width = 0
         self.rendered_height = 0
+        self.derotation_matrix = pymupdf.Matrix(1, 0, 0, 1, 0, 0)
+        self.attachment_regions: list[AttachmentRegion] = []
         self.undo_stack: list[AddedAttachment] = []
 
         self.page_text = tk.StringVar(value="Sem PDF aberto")
         self.zoom_text = tk.StringVar(value="125%")
         self.status_text = tk.StringVar(
-            value="Abra um PDF. Depois, faça duplo clique no local onde pretende o ícone."
+            value=(
+                "Abra um PDF. Duplo clique num ícone para abrir o anexo, "
+                "ou fora de um ícone para adicionar outro PDF."
+            )
         )
         self.icon_name = tk.StringVar(value="Paperclip")
         self.default_description = tk.StringVar(value="Fluxo")
@@ -121,23 +642,29 @@ class PdfAttachmentEditor(tk.Tk):
             side=tk.LEFT, padx=(8, 12)
         )
 
-        self.zoom_out_button = ttk.Button(toolbar, text="-", width=3, command=self.zoom_out)
+        self.zoom_out_button = ttk.Button(
+            toolbar, text="-", width=3, command=self.zoom_out
+        )
         self.zoom_out_button.pack(side=tk.LEFT)
 
         ttk.Label(toolbar, textvariable=self.zoom_text, width=7, anchor=tk.CENTER).pack(
             side=tk.LEFT, padx=3
         )
 
-        self.zoom_in_button = ttk.Button(toolbar, text="+", width=3, command=self.zoom_in)
+        self.zoom_in_button = ttk.Button(
+            toolbar, text="+", width=3, command=self.zoom_in
+        )
         self.zoom_in_button.pack(side=tk.LEFT)
 
-        self.fit_button = ttk.Button(toolbar, text="Ajustar largura", command=self.fit_width)
+        self.fit_button = ttk.Button(
+            toolbar, text="Ajustar largura", command=self.fit_width
+        )
         self.fit_button.pack(side=tk.LEFT, padx=(6, 0))
 
         options = ttk.Frame(self, padding=(8, 0, 8, 7))
         options.pack(side=tk.TOP, fill=tk.X)
 
-        ttk.Label(options, text="Descrição do anexo:").pack(side=tk.LEFT)
+        ttk.Label(options, text="Descrição do novo anexo:").pack(side=tk.LEFT)
         ttk.Entry(options, textvariable=self.default_description, width=28).pack(
             side=tk.LEFT, padx=(5, 14)
         )
@@ -154,7 +681,10 @@ class PdfAttachmentEditor(tk.Tk):
 
         ttk.Label(
             options,
-            text="Duplo clique na página para escolher e incorporar outro PDF.",
+            text=(
+                "Duplo clique num ícone: abrir. "
+                "Duplo clique noutro ponto: incorporar um novo PDF."
+            ),
         ).pack(side=tk.LEFT)
 
         viewer = ttk.Frame(self)
@@ -178,6 +708,8 @@ class PdfAttachmentEditor(tk.Tk):
             xscrollcommand=horizontal_scroll.set,
         )
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
+        self.canvas.bind("<Motion>", self._on_mouse_move)
+        self.canvas.bind("<Leave>", self._on_mouse_leave)
         self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
         self.canvas.bind("<Button-4>", self._on_mouse_wheel_linux)
         self.canvas.bind("<Button-5>", self._on_mouse_wheel_linux)
@@ -192,15 +724,15 @@ class PdfAttachmentEditor(tk.Tk):
         status_bar.pack(side=tk.BOTTOM, fill=tk.X)
 
     def _bind_shortcuts(self) -> None:
-        self.bind_all("<Control-o>", lambda _event: self.open_pdf())
-        self.bind_all("<Control-s>", lambda _event: self.save_pdf())
-        self.bind_all("<Control-Shift-S>", lambda _event: self.save_pdf_as())
-        self.bind_all("<Control-z>", lambda _event: self.undo_last_attachment())
-        self.bind_all("<Prior>", lambda _event: self.previous_page())
-        self.bind_all("<Next>", lambda _event: self.next_page())
-        self.bind_all("<Control-plus>", lambda _event: self.zoom_in())
-        self.bind_all("<Control-equal>", lambda _event: self.zoom_in())
-        self.bind_all("<Control-minus>", lambda _event: self.zoom_out())
+        self.bind("<Control-o>", lambda _event: self.open_pdf())
+        self.bind("<Control-s>", lambda _event: self.save_pdf())
+        self.bind("<Control-Shift-S>", lambda _event: self.save_pdf_as())
+        self.bind("<Control-z>", lambda _event: self.undo_last_attachment())
+        self.bind("<Prior>", lambda _event: self.previous_page())
+        self.bind("<Next>", lambda _event: self.next_page())
+        self.bind("<Control-plus>", lambda _event: self.zoom_in())
+        self.bind("<Control-equal>", lambda _event: self.zoom_in())
+        self.bind("<Control-minus>", lambda _event: self.zoom_out())
 
     def _set_status(self, text: str) -> None:
         self.status_text.set(text)
@@ -293,6 +825,7 @@ class PdfAttachmentEditor(tk.Tk):
             self.zoom = 1.25
             self.dirty = False
             self.undo_stack.clear()
+            self.attachment_regions.clear()
 
             try:
                 if self.doc.get_sigflags() > 0:
@@ -302,12 +835,11 @@ class PdfAttachmentEditor(tk.Tk):
                         parent=self,
                     )
             except Exception:
-                # Alguns PDFs danificados podem falhar nesta verificação sem impedir a edição.
                 pass
 
             self.after_idle(self.fit_width)
             self._set_status(
-                "PDF aberto. Faça duplo clique no local onde pretende adicionar o anexo."
+                "PDF aberto. Duplo clique num ícone para abrir o anexo, ou fora de um ícone para adicionar outro PDF."
             )
         except Exception as exc:
             if new_doc is not None:
@@ -329,6 +861,7 @@ class PdfAttachmentEditor(tk.Tk):
             self.page_text.set("Sem PDF aberto")
             self.rendered_width = 0
             self.rendered_height = 0
+            self.attachment_regions.clear()
             self._update_controls()
             return
 
@@ -337,15 +870,14 @@ class PdfAttachmentEditor(tk.Tk):
             matrix = pymupdf.Matrix(self.zoom, self.zoom)
             pixmap = page.get_pixmap(matrix=matrix, alpha=False, annots=True)
 
-            image = Image.frombytes(
-                "RGB",
-                (pixmap.width, pixmap.height),
-                pixmap.samples,
-            )
+            image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
             self.photo_image = ImageTk.PhotoImage(image)
 
             self.rendered_width = pixmap.width
             self.rendered_height = pixmap.height
+            self.derotation_matrix = pymupdf.Matrix(page.derotation_matrix)
+            self.attachment_regions = _collect_attachment_regions(page)
+
             self.canvas.delete("all")
             self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo_image)
             self.canvas.configure(
@@ -365,14 +897,66 @@ class PdfAttachmentEditor(tk.Tk):
         finally:
             self._update_controls()
 
+    def _canvas_position(self, event: tk.Event) -> tuple[float, float]:
+        return (
+            float(self.canvas.canvasx(event.x)),
+            float(self.canvas.canvasy(event.y)),
+        )
+
+    def _region_at_canvas_position(
+        self, canvas_x: float, canvas_y: float
+    ) -> Optional[AttachmentRegion]:
+        if not (
+            0 <= canvas_x < self.rendered_width
+            and 0 <= canvas_y < self.rendered_height
+        ):
+            return None
+        return _find_attachment_region(
+            self.attachment_regions,
+            canvas_x / self.zoom,
+            canvas_y / self.zoom,
+            self.derotation_matrix,
+        )
+
     def _on_double_click(self, event: tk.Event) -> None:
         if self.doc is None:
             return
 
-        canvas_x = float(self.canvas.canvasx(event.x))
-        canvas_y = float(self.canvas.canvasy(event.y))
+        canvas_x, canvas_y = self._canvas_position(event)
+        if not (
+            0 <= canvas_x < self.rendered_width
+            and 0 <= canvas_y < self.rendered_height
+        ):
+            return
 
-        if not (0 <= canvas_x < self.rendered_width and 0 <= canvas_y < self.rendered_height):
+        existing_region = self._region_at_canvas_position(canvas_x, canvas_y)
+        if existing_region is not None:
+            self._open_existing_attachment(existing_region)
+            return
+
+        self._insert_new_attachment(canvas_x, canvas_y)
+
+    def _open_existing_attachment(self, region: AttachmentRegion) -> None:
+        if self.doc is None:
+            return
+
+        try:
+            page = self.doc.load_page(self.page_number)
+            payload = _extract_attachment(page, region.annotation_xref)
+            self._set_status(f"A abrir o PDF incorporado: {payload.filename}")
+            _open_attachment_payload(self, payload)
+            self._set_status(
+                f"PDF incorporado aberto na aplicação: {payload.filename}"
+            )
+        except Exception as exc:
+            messagebox.showerror(
+                "Erro ao abrir o anexo",
+                f"Não foi possível extrair ou abrir o ficheiro incorporado.\n\n{exc}",
+                parent=self,
+            )
+
+    def _insert_new_attachment(self, canvas_x: float, canvas_y: float) -> None:
+        if self.doc is None:
             return
 
         selected = filedialog.askopenfilename(
@@ -396,17 +980,11 @@ class PdfAttachmentEditor(tk.Tk):
 
         try:
             attachment_data = attachment_path.read_bytes()
-            # Validação simples para evitar incorporar um ficheiro com extensão PDF mas conteúdo inválido.
             with pymupdf.open(stream=attachment_data, filetype="pdf") as validation_doc:
                 if len(validation_doc) == 0:
                     raise ValueError("O PDF escolhido não contém páginas.")
 
             page = self.doc.load_page(self.page_number)
-
-            # O pixmap é apresentado no sistema de coordenadas da página rodada.
-            # Os métodos de edição do PyMuPDF recebem coordenadas da página sem rotação.
-            # Primeiro definimos o retângulo visual de 18 x 18 pontos no local clicado
-            # e depois convertemo-lo para as coordenadas internas da página.
             displayed_x = min(
                 max(0.0, canvas_x / self.zoom),
                 max(0.0, page.rect.width - 18),
@@ -431,8 +1009,6 @@ class PdfAttachmentEditor(tk.Tk):
                 desc=description,
                 icon=self.icon_name.get(),
             )
-            # Garante que o ícone fica exatamente no ponto visual escolhido,
-            # incluindo em páginas com rotação de 90, 180 ou 270 graus.
             annotation.set_rect(pdf_rect)
             annotation.set_info(
                 title="Anexo PDF",
@@ -441,18 +1017,19 @@ class PdfAttachmentEditor(tk.Tk):
             )
             annotation.update()
 
-            added = AddedAttachment(
-                page_number=self.page_number,
-                annotation_xref=annotation.xref,
-                filename=attachment_path.name,
+            self.undo_stack.append(
+                AddedAttachment(
+                    page_number=self.page_number,
+                    annotation_xref=annotation.xref,
+                    filename=attachment_path.name,
+                )
             )
-            self.undo_stack.append(added)
             self.dirty = True
 
             self.doc.reload_page(page)
             self._render_current_page()
             self._set_status(
-                f"Anexo incorporado: {attachment_path.name}. Guarde o PDF para concluir."
+                f"Anexo incorporado: {attachment_path.name}. Um duplo clique no ícone já o abre nesta aplicação."
             )
         except Exception as exc:
             messagebox.showerror(
@@ -462,6 +1039,23 @@ class PdfAttachmentEditor(tk.Tk):
             )
         finally:
             self._update_controls()
+
+    def _on_mouse_move(self, event: tk.Event) -> None:
+        if self.doc is None:
+            return
+        canvas_x, canvas_y = self._canvas_position(event)
+        region = self._region_at_canvas_position(canvas_x, canvas_y)
+        if region is None:
+            self.canvas.configure(cursor="")
+            return
+
+        self.canvas.configure(cursor="hand2")
+        self._set_status(
+            f"Duplo clique para abrir o ficheiro incorporado: {region.filename}"
+        )
+
+    def _on_mouse_leave(self, _event: tk.Event) -> None:
+        self.canvas.configure(cursor="")
 
     def undo_last_attachment(self) -> None:
         if self.doc is None or not self.undo_stack:
@@ -523,7 +1117,6 @@ class PdfAttachmentEditor(tk.Tk):
                 )
                 return False
         except OSError:
-            # Se a resolução do caminho falhar, o próprio save apresentará o erro adequado.
             pass
 
         return self._save_to(output)
@@ -546,8 +1139,7 @@ class PdfAttachmentEditor(tk.Tk):
             self._update_controls()
             messagebox.showinfo(
                 "PDF guardado",
-                "O PDF foi guardado com o ficheiro incorporado.\n\n"
-                "Teste-o num leitor de PDF de escritório com suporte para anexos.",
+                "O PDF foi guardado com os ficheiros incorporados. Pode voltar a abri-lo nesta aplicação para visualizar os anexos sem um leitor externo.",
                 parent=self,
             )
             return True
@@ -594,7 +1186,7 @@ class PdfAttachmentEditor(tk.Tk):
         self._render_current_page()
 
     def _on_mouse_wheel(self, event: tk.Event) -> None:
-        if event.state & 0x0004:  # Ctrl premido no Windows/Linux
+        if event.state & 0x0004:
             if event.delta > 0:
                 self.zoom_in()
             elif event.delta < 0:
@@ -622,7 +1214,7 @@ def main() -> int:
         app.mainloop()
         return 0
     except tk.TclError as exc:
-        print(f"Não foi possível iniciar a interface grafica: {exc}", file=sys.stderr)
+        print(f"Não foi possível iniciar a interface gráfica: {exc}", file=sys.stderr)
         return 1
 
 
