@@ -1,12 +1,48 @@
-# Editor e visualizador de anexos PDF - versão 2.2
+# Editor e visualizador de anexos PDF - versão 2.3
 
 Aplicação local e offline para incorporar PDFs dentro de outro PDF e visualizar os PDFs incorporados sem depender do Adobe Acrobat Reader ou de outro leitor externo.
 
-## Alteração da versão 2.2
+## Alteração da versão 2.3
 
-A janela usada para apresentar um PDF incorporado passou a ser uma janela normal e totalmente redimensionável.
+A aplicação passou a utilizar o ícone próprio incluído no ficheiro:
 
-Agora é possível:
+```text
+editor_visualizador_anexos_pdf.ico
+```
+
+O ícone é aplicado:
+
+- à janela principal;
+- às janelas dos PDFs incorporados;
+- à barra de tarefas do Windows, conforme o comportamento do sistema;
+- ao executável criado com PyInstaller;
+- ao ficheiro apresentado no Explorador do Windows.
+
+O mesmo código funciona quando a aplicação é executada diretamente pelo Python e quando é empacotada num executável PyInstaller. No modo executável, o programa procura automaticamente o ícone na pasta temporária de recursos criada pelo PyInstaller.
+
+O ficheiro do manual passou a chamar-se `README.md`.
+
+### Conteúdo do ficheiro ICO
+
+O ficheiro fornecido contém as seguintes resoluções:
+
+- 16 x 16 px
+- 20 x 20 px
+- 24 x 24 px
+- 32 x 32 px
+- 40 x 40 px
+- 48 x 48 px
+- 64 x 64 px
+- 128 x 128 px
+- 256 x 256 px
+
+Estas dimensões permitem ao Windows escolher a versão mais adequada para menus, janelas, barra de tarefas, atalhos e Explorador de Ficheiros.
+
+## Alteração mantida da versão 2.2
+
+A janela usada para apresentar um PDF incorporado é uma janela normal e totalmente redimensionável.
+
+É possível:
 
 - arrastar qualquer margem ou canto da janela;
 - maximizar e restaurar a janela através dos controlos do Windows;
@@ -58,6 +94,20 @@ Quando o cursor passa sobre um ícone reconhecido, muda para uma mão e a barra 
 - Incorpora novos PDFs com os ícones `Paperclip`, `PushPin`, `Tag` ou `Graph`.
 - Mantém a função para anular o último anexo inserido na sessão.
 - Guarda o resultado num novo PDF, sem substituir o original.
+- Usa um ícone próprio na aplicação e no executável Windows.
+
+## Ficheiros do projeto
+
+```text
+editor_anexos_pdf.py
+editor_visualizador_anexos_pdf.ico
+requirements.txt
+INSTALAR_E_INICIAR.bat
+README.md
+EXEMPLO\EXEMPLO_COM_ANEXOS.pdf
+```
+
+O ficheiro `editor_visualizador_anexos_pdf.ico` deve permanecer na mesma pasta do script quando a aplicação é executada diretamente pelo Python.
 
 ## Instalação no Windows
 
@@ -125,16 +175,49 @@ O PDF incorporado é aberto diretamente a partir dos bytes guardados no document
 - `Ctrl+0`: voltar a ajustar à largura e reativar o ajuste automático
 - `Esc`: fechar a janela
 
-## Criar um executável Windows opcional
+## Criar um executável Windows com o ícone
 
-Depois de confirmar que a aplicação funciona:
+A criação do executável deve ser feita no Windows. Confirme primeiro que estes três ficheiros estão na mesma pasta:
 
-```powershell
-python -m pip install pyinstaller
-python -m PyInstaller --noconsole --onefile --name EditorAnexosPDF editor_anexos_pdf.py
+```text
+editor_anexos_pdf.py
+editor_visualizador_anexos_pdf.ico
+requirements.txt
 ```
 
-O executável será criado na pasta `dist`.
+Instale as dependências e o PyInstaller:
+
+```powershell
+python -m pip install -r requirements.txt
+python -m pip install pyinstaller
+```
+
+Crie o executável com o seguinte comando:
+
+```powershell
+python -m PyInstaller --noconfirm --clean --onefile --noconsole --name EditorAnexosPDF --icon editor_visualizador_anexos_pdf.ico --add-data "editor_visualizador_anexos_pdf.ico:." editor_anexos_pdf.py
+```
+
+Caso seja necessário usar o comando `py`:
+
+```powershell
+py -m PyInstaller --noconfirm --clean --onefile --noconsole --name EditorAnexosPDF --icon editor_visualizador_anexos_pdf.ico --add-data "editor_visualizador_anexos_pdf.ico:." editor_anexos_pdf.py
+```
+
+### Função das opções relacionadas com o ícone
+
+- `--icon editor_visualizador_anexos_pdf.ico` define o ícone do ficheiro executável e dos atalhos criados a partir dele.
+- `--add-data "editor_visualizador_anexos_pdf.ico:."` inclui o ficheiro ICO dentro do pacote para que a aplicação o possa aplicar às janelas durante a execução.
+
+As duas opções são necessárias. Usar apenas `--icon` altera o aspeto do executável no Explorador do Windows, mas não garante que o ficheiro ICO esteja disponível para o código da aplicação quando esta é executada no modo `--onefile`.
+
+O executável será criado em:
+
+```text
+dist\EditorAnexosPDF.exe
+```
+
+As pastas `build`, `dist` e o ficheiro `EditorAnexosPDF.spec` podem ser removidos quando já não forem necessários. O executável final não precisa de ter o ficheiro `.ico` ao lado, porque o recurso foi incorporado através de `--add-data`.
 
 ## Limites importantes
 

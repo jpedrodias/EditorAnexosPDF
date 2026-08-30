@@ -40,7 +40,8 @@ except ImportError as exc:  # pragma: no cover - apenas para arranque sem depend
 
 
 APP_NAME = "Editor e visualizador de anexos PDF"
-APP_VERSION = "2.2"
+APP_VERSION = "2.3"
+ICON_FILENAME = "editor_visualizador_anexos_pdf.ico"
 SUPPORTED_ICONS = ("Paperclip", "PushPin", "Tag", "Graph")
 MIN_ZOOM = 0.25
 MAX_ZOOM = 5.0
@@ -52,6 +53,57 @@ INITIAL_FIT_MIN_CANVAS_WIDTH = 350
 INITIAL_FIT_MIN_CANVAS_HEIGHT = 250
 RESIZE_FIT_DELAY_MS = 160
 FILE_ATTACHMENT_TYPE = getattr(pymupdf, "PDF_ANNOT_FILE_ATTACHMENT", 17)
+
+
+def _resource_path(filename: str) -> Path:
+    """Resolve recursos junto ao script ou dentro de um executável PyInstaller."""
+
+    bundle_directory = getattr(sys, "_MEIPASS", None)
+    if bundle_directory:
+        return Path(bundle_directory) / filename
+    return Path(__file__).resolve().parent / filename
+
+
+def _apply_window_icon(window: tk.Misc) -> None:
+    """Aplica o ícone da aplicação sem impedir o arranque se estiver ausente."""
+
+    icon_path = _resource_path(ICON_FILENAME)
+    if not icon_path.is_file():
+        return
+
+    # O ICO contém várias resoluções. Entregá-las todas ao Tk permite ao
+    # gestor de janelas escolher a mais adequada para cada contexto.
+    try:
+        icon_photos: list[ImageTk.PhotoImage] = []
+        with Image.open(icon_path) as source_image:
+            if hasattr(source_image, "ico"):
+                sizes = sorted(
+                    source_image.ico.sizes(),
+                    key=lambda size: size[0] * size[1],
+                    reverse=True,
+                )
+                icon_images = [source_image.ico.getimage(size) for size in sizes]
+            else:
+                icon_images = [source_image.copy()]
+
+            for icon_image in icon_images:
+                icon_photos.append(
+                    ImageTk.PhotoImage(icon_image.convert("RGBA"), master=window)
+                )
+
+        if icon_photos:
+            window.iconphoto(True, *icon_photos)
+            # As referências devem permanecer vivas enquanto a janela existir.
+            setattr(window, "_application_icon_photos", tuple(icon_photos))
+            return
+    except (OSError, tk.TclError, AttributeError):
+        pass
+
+    # Recurso de compatibilidade específico do Windows, caso iconphoto falhe.
+    try:
+        window.iconbitmap(default=str(icon_path))
+    except (tk.TclError, AttributeError):
+        pass
 
 
 @dataclass(frozen=True)
@@ -327,6 +379,7 @@ class EmbeddedPdfViewer(tk.Toplevel):
         )
 
         self.title(f"PDF incorporado - {self.filename}")
+        _apply_window_icon(self)
         self.geometry("1040x780")
         self.minsize(700, 520)
         self.resizable(True, True)
@@ -735,6 +788,7 @@ class PdfAttachmentEditor(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"{APP_NAME} v{APP_VERSION}")
+        _apply_window_icon(self)
         self.geometry("1180x840")
         self.minsize(780, 580)
 
