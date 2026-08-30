@@ -40,11 +40,16 @@ except ImportError as exc:  # pragma: no cover - apenas para arranque sem depend
 
 
 APP_NAME = "Editor e visualizador de anexos PDF"
+APP_VERSION = "2.1"
 SUPPORTED_ICONS = ("Paperclip", "PushPin", "Tag", "Graph")
 MIN_ZOOM = 0.25
 MAX_ZOOM = 5.0
 ZOOM_STEP = 1.20
 ANNOTATION_HIT_MARGIN = 3.5
+INITIAL_FIT_RETRY_MS = 50
+INITIAL_FIT_MAX_ATTEMPTS = 20
+INITIAL_FIT_MIN_CANVAS_WIDTH = 350
+INITIAL_FIT_MIN_CANVAS_HEIGHT = 250
 FILE_ATTACHMENT_TYPE = getattr(pymupdf, "PDF_ANNOT_FILE_ATTACHMENT", 17)
 
 
@@ -307,6 +312,9 @@ class EmbeddedPdfViewer(tk.Toplevel):
         self.rendered_height = 0
         self.derotation_matrix = pymupdf.Matrix(1, 0, 0, 1, 0, 0)
         self.attachment_regions: list[AttachmentRegion] = []
+        self._initial_fit_pending = True
+        self._initial_fit_attempts = 0
+        self._initial_fit_after_id: Optional[str] = None
 
         self.page_text = tk.StringVar(value="")
         self.zoom_text = tk.StringVar(value="115%")
@@ -322,7 +330,12 @@ class EmbeddedPdfViewer(tk.Toplevel):
         self._build_ui()
         self._bind_shortcuts()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after_idle(self.fit_width)
+
+        # Um Toplevel ainda pode ter um Canvas com apenas 1-200 px durante
+        # after_idle, sobretudo no Windows. O ajuste inicial só é feito depois
+        # de a janela ter sido realmente mapeada e dimensionada.
+        self.bind("<Map>", self._on_initial_map, add="+")
+        self._schedule_initial_fit()
 
     def _build_ui(self) -> None:
         toolbar = ttk.Frame(self, padding=(8, 7))
@@ -391,6 +404,7 @@ class EmbeddedPdfViewer(tk.Toplevel):
             xscrollcommand=horizontal_scroll.set,
         )
 
+        self.canvas.bind("<Configure>", self._on_initial_canvas_configure, add="+")
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
         self.canvas.bind("<Motion>", self._on_mouse_move)
         self.canvas.bind("<Leave>", self._on_mouse_leave)
@@ -414,6 +428,66 @@ class EmbeddedPdfViewer(tk.Toplevel):
         self.bind("<Control-equal>", lambda _event: self.zoom_in())
         self.bind("<Control-minus>", lambda _event: self.zoom_out())
         self.bind("<Escape>", lambda _event: self._on_close())
+
+    def _on_initial_map(self, event: tk.Event) -> None:
+        """Agenda o primeiro ajuste quando a janela passa a estar visível."""
+
+        if event.widget is self and self._initial_fit_pending:
+            self._schedule_initial_fit(20)
+
+    def _on_initial_canvas_configure(self, event: tk.Event) -> None:
+        """Usa o primeiro tamanho real do Canvas para calcular o zoom inicial."""
+
+        if not self._initial_fit_pending:
+            return
+        if (
+            event.width >= INITIAL_FIT_MIN_CANVAS_WIDTH
+            and event.height >= INITIAL_FIT_MIN_CANVAS_HEIGHT
+        ):
+            self._schedule_initial_fit(20)
+
+    def _schedule_initial_fit(self, delay_ms: int = INITIAL_FIT_RETRY_MS) -> None:
+        """Agenda ou reagenda, uma única vez, o ajuste inicial à largura."""
+
+        if not self._initial_fit_pending or not self.winfo_exists():
+            return
+        if self._initial_fit_after_id is not None:
+            try:
+                self.after_cancel(self._initial_fit_after_id)
+            except tk.TclError:
+                pass
+        self._initial_fit_after_id = self.after(delay_ms, self._try_initial_fit_width)
+
+    def _try_initial_fit_width(self) -> None:
+        """Espera pela geometria efetiva do Toplevel antes de ajustar o zoom."""
+
+        self._initial_fit_after_id = None
+        if not self._initial_fit_pending or not self.winfo_exists():
+            return
+
+        self.update_idletasks()
+        canvas_width = self.canvas.winfo_width()
+        canvas_height = self.canvas.winfo_height()
+        geometry_ready = (
+            self.winfo_ismapped()
+            and canvas_width >= INITIAL_FIT_MIN_CANVAS_WIDTH
+            and canvas_height >= INITIAL_FIT_MIN_CANVAS_HEIGHT
+        )
+
+        if geometry_ready:
+            self._initial_fit_pending = False
+            self.fit_width()
+            return
+
+        self._initial_fit_attempts += 1
+        if self._initial_fit_attempts < INITIAL_FIT_MAX_ATTEMPTS:
+            self._schedule_initial_fit()
+            return
+
+        # Salvaguarda: após cerca de um segundo, usa a melhor geometria
+        # disponível em vez de deixar a página sem renderização.
+        self._initial_fit_pending = False
+        self.fit_width()
 
     def _update_controls(self) -> None:
         self.previous_button.configure(
@@ -562,6 +636,12 @@ class EmbeddedPdfViewer(tk.Toplevel):
             self.canvas.yview_scroll(1, "units")
 
     def _on_close(self) -> None:
+        if self._initial_fit_after_id is not None:
+            try:
+                self.after_cancel(self._initial_fit_after_id)
+            except tk.TclError:
+                pass
+            self._initial_fit_after_id = None
         try:
             self.doc.close()
         finally:
@@ -571,7 +651,7 @@ class EmbeddedPdfViewer(tk.Toplevel):
 class PdfAttachmentEditor(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title(APP_NAME)
+        self.title(f"{APP_NAME} v{APP_VERSION}")
         self.geometry("1180x840")
         self.minsize(780, 580)
 
@@ -741,7 +821,7 @@ class PdfAttachmentEditor(tk.Tk):
     def _update_title(self) -> None:
         filename = self.source_path.name if self.source_path else "sem ficheiro"
         marker = " *" if self.dirty else ""
-        self.title(f"{APP_NAME} - {filename}{marker}")
+        self.title(f"{APP_NAME} v{APP_VERSION} - {filename}{marker}")
 
     def _update_controls(self) -> None:
         has_doc = self.doc is not None

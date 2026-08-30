@@ -1,6 +1,17 @@
-# Editor e visualizador de anexos PDF
+# Editor e visualizador de anexos PDF - versão 2.1
+
+## Correção da versão 2.1
+
+Ao abrir um PDF incorporado, o zoom inicial é agora calculado apenas depois de a nova janela ter recebido a sua largura real. Isto evita aberturas incorretas, por exemplo a 38%, causadas pelo cálculo prematuro sobre um `Canvas` ainda não dimensionado. O PDF incorporado abre ajustado à largura da respetiva janela.
+
 
 Aplicação local e offline para incorporar PDFs dentro de outro PDF e para visualizar os PDFs incorporados sem depender do Adobe Acrobat Reader ou de outro leitor externo.
+
+## Correção da versão 2.1
+
+A janela de um PDF incorporado espera agora que a área de visualização tenha a sua largura real antes de calcular o zoom inicial. Assim, o documento abre efetivamente com **Ajustar largura**, em vez de usar uma largura temporária muito pequena durante a criação da janela, que podia originar valores próximos de 34% a 38%.
+
+O botão **Ajustar largura** continua disponível para voltar a aplicar o cálculo manualmente.
 
 ## Comportamento do duplo clique
 
