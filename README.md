@@ -1,8 +1,47 @@
-# Editor e visualizador de anexos PDF - versão 2.3
+# Editor e visualizador de anexos PDF - versão 2.4
 
 Aplicação local e offline para incorporar PDFs dentro de outro PDF e visualizar os PDFs incorporados sem depender do Adobe Acrobat Reader ou de outro leitor externo.
 
-## Alteração da versão 2.3
+## Alterações da versão 2.4
+
+### Tamanho do ícone configurável
+
+O ícone que representa o ficheiro incorporado deixou de ter o tamanho fixo e reduzido das versões anteriores.
+
+Antes de inserir um novo anexo, é possível escolher:
+
+- 24 pt
+- 32 pt
+- 36 pt
+- 40 pt
+- 48 pt
+- 56 pt
+- 64 pt
+
+O valor predefinido é **36 pt**.
+
+A aplicação redimensiona o próprio desenho normalizado da anotação `FileAttachment`, e não apenas a sua área de clique. Por isso, o ícone fica efetivamente maior no PDF guardado e nos visualizadores que apresentam anotações.
+
+### Descrição visível junto ao ícone
+
+O conteúdo do campo **Descrição / texto visível** é colocado junto ao ícone através de uma etiqueta clara e de elevado contraste.
+
+A etiqueta:
+
+- fica, por defeito, à direita do ícone;
+- passa automaticamente para a esquerda quando não existe espaço à direita;
+- ajusta a largura ao texto;
+- quebra descrições longas em várias linhas;
+- mantém a orientação correta em páginas rodadas;
+- também funciona como área clicável dentro desta aplicação.
+
+A opção **Mostrar junto ao ícone** vem ativada. Pode ser desativada antes de inserir um anexo quando se pretende guardar apenas o ícone.
+
+O comando **Anular último** remove simultaneamente o ícone e a respetiva etiqueta.
+
+Estas alterações são aplicadas aos novos anexos inseridos com a versão 2.4. Anexos criados anteriormente continuam funcionais, mas mantêm a aparência com que foram originalmente guardados.
+
+## Alteração mantida da versão 2.3
 
 A aplicação passou a utilizar o ícone próprio incluído no ficheiro:
 
@@ -75,10 +114,10 @@ O zoom inicial do PDF incorporado só é calculado depois de a nova janela receb
 
 A aplicação distingue automaticamente dois casos:
 
-1. **Duplo clique sobre um ícone de anexo existente**: extrai o PDF da anotação e abre-o numa nova janela do visualizador interno.
-2. **Duplo clique fora de um ícone de anexo**: abre a janela de seleção para incorporar um novo PDF nessa posição.
+1. **Duplo clique sobre um ícone ou sobre a descrição visível associada**: extrai o PDF da anotação e abre-o numa nova janela do visualizador interno.
+2. **Duplo clique fora de um ícone ou descrição associada**: abre a janela de seleção para incorporar um novo PDF nessa posição.
 
-Quando o cursor passa sobre um ícone reconhecido, muda para uma mão e a barra de estado mostra o nome do ficheiro incorporado.
+Quando o cursor passa sobre um ícone ou uma descrição associada, muda para uma mão e a barra de estado mostra a descrição e o nome do ficheiro incorporado.
 
 ## Funcionalidades
 
@@ -92,7 +131,10 @@ Quando o cursor passa sobre um ícone reconhecido, muda para uma mão e a barra 
 - Permite guardar uma cópia local do PDF incorporado.
 - Permite abrir anexos dentro de outros PDFs incorporados.
 - Incorpora novos PDFs com os ícones `Paperclip`, `PushPin`, `Tag` ou `Graph`.
-- Mantém a função para anular o último anexo inserido na sessão.
+- Permite escolher o tamanho do ícone entre 24 pt e 64 pt.
+- Apresenta a descrição do anexo numa etiqueta visível junto ao ícone.
+- Permite abrir o anexo através de duplo clique no ícone ou na etiqueta.
+- Mantém a função para anular o último anexo e a respetiva etiqueta.
 - Guarda o resultado num novo PDF, sem substituir o original.
 - Usa um ícone próprio na aplicação e no executável Windows.
 
@@ -140,16 +182,18 @@ py editor_anexos_pdf.py
 
 1. Premir **Abrir PDF** e escolher o PDF principal.
 2. Navegar até à página pretendida.
-3. Fazer duplo clique numa posição sem ícone.
-4. Escolher o PDF que será incorporado.
-5. Alterar previamente a descrição e o tipo de ícone, quando necessário.
-6. Premir **Guardar como...**.
+3. Definir a descrição que deve aparecer junto ao ícone.
+4. Escolher o tipo e o tamanho do ícone.
+5. Manter ativa, ou desativar, a opção **Mostrar junto ao ícone**.
+6. Fazer duplo clique numa posição sem anexo.
+7. Escolher o PDF que será incorporado.
+8. Premir **Guardar como...**.
 
 ## Utilização como visualizador
 
 1. Abrir na aplicação um PDF que contenha ícones de ficheiros incorporados.
-2. Passar o cursor sobre o ícone. O cursor muda para uma mão.
-3. Fazer duplo clique no ícone.
+2. Passar o cursor sobre o ícone ou sobre a descrição associada. O cursor muda para uma mão.
+3. Fazer duplo clique no ícone ou na descrição.
 4. O PDF incorporado abre numa nova janela da própria aplicação.
 5. Redimensionar ou maximizar a janela conforme necessário.
 6. Usar **Guardar cópia...** quando for necessário extrair o ficheiro.
@@ -222,6 +266,7 @@ As pastas `build`, `dist` e o ficheiro `EditorAnexosPDF.spec` podem ser removido
 ## Limites importantes
 
 - O duplo clique interno funciona com anotações do tipo `FileAttachment`, que é o mesmo tipo criado pela aplicação.
+- A etiqueta visível é associada ao anexo pela própria aplicação. Noutros leitores de PDF, o ícone continua a ser o elemento normalizado que abre o ficheiro incorporado.
 - Um anexo sem ícone na página não pode ser ativado por coordenadas.
 - Se uma anotação contiver um ficheiro que não seja um PDF válido, a aplicação permite guardar uma cópia, mas não o consegue apresentar como PDF.
 - Alterar um PDF assinado digitalmente pode invalidar a assinatura.

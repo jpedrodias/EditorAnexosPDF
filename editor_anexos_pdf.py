@@ -7,6 +7,8 @@ Funcionamento principal:
   dentro da própria aplicação;
 - um duplo clique fora de um ícone pede a escolha de outro PDF e cria uma
   anotação FileAttachment na posição escolhida;
+- permite escolher o tamanho visual do ícone e apresentar a descrição numa
+  etiqueta visível e clicável junto ao anexo;
 - permite guardar uma nova cópia do PDF principal e extrair uma cópia dos
   PDFs incorporados.
 
@@ -16,7 +18,9 @@ Dependências:
 
 from __future__ import annotations
 
+import re
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -40,13 +44,29 @@ except ImportError as exc:  # pragma: no cover - apenas para arranque sem depend
 
 
 APP_NAME = "Editor e visualizador de anexos PDF"
-APP_VERSION = "2.3"
+APP_VERSION = "2.4"
 ICON_FILENAME = "editor_visualizador_anexos_pdf.ico"
 SUPPORTED_ICONS = ("Paperclip", "PushPin", "Tag", "Graph")
+SUPPORTED_ICON_SIZES = (24, 32, 36, 40, 48, 56, 64)
+DEFAULT_ICON_SIZE = 36
 MIN_ZOOM = 0.25
 MAX_ZOOM = 5.0
 ZOOM_STEP = 1.20
 ANNOTATION_HIT_MARGIN = 3.5
+ATTACHMENT_SUBJECT_PREFIX = "EditorAnexosPDF:Attachment:"
+LABEL_SUBJECT_PREFIX = "EditorAnexosPDF:Label:"
+LABEL_FONT_NAME = "HeBo"
+LABEL_FONT_FALLBACK = "Helv"
+LABEL_MIN_FONT_SIZE = 10.5
+LABEL_MAX_FONT_SIZE = 16.0
+LABEL_GAP = 7.0
+LABEL_PADDING_X = 9.0
+LABEL_PADDING_Y = 4.5
+LABEL_MIN_WIDTH = 64.0
+LABEL_MAX_WIDTH = 250.0
+LABEL_TEXT_COLOR = (0.07, 0.13, 0.23)
+LABEL_FILL_COLOR = (0.94, 0.97, 1.0)
+LABEL_OPACITY = 0.96
 INITIAL_FIT_RETRY_MS = 50
 INITIAL_FIT_MAX_ATTEMPTS = 20
 INITIAL_FIT_MIN_CANVAS_WIDTH = 350
@@ -110,6 +130,7 @@ def _apply_window_icon(window: tk.Misc) -> None:
 class AddedAttachment:
     page_number: int
     annotation_xref: int
+    label_annotation_xref: Optional[int]
     filename: str
 
 
@@ -118,7 +139,8 @@ class AttachmentRegion:
     """Dados estáveis de uma anotação usados para deteção do clique."""
 
     annotation_xref: int
-    rect: tuple[float, float, float, float]
+    icon_rect: tuple[float, float, float, float]
+    hit_rect: tuple[float, float, float, float]
     filename: str
     description: str
 
@@ -130,6 +152,331 @@ class AttachmentPayload:
     data: bytes
     filename: str
     description: str
+
+
+@dataclass(frozen=True)
+class AttachmentLayout:
+    """Geometria visual calculada na orientação apresentada ao utilizador."""
+
+    icon_rect: tuple[float, float, float, float]
+    label_rect: Optional[tuple[float, float, float, float]]
+    label_text: str
+    label_font_size: float
+
+
+def _annotation_subject(annotation: pymupdf.Annot) -> str:
+    """Obtém o assunto de uma anotação sem propagar erros do PDF."""
+
+    try:
+        info = annotation.info or {}
+    except Exception:
+        return ""
+    return str(info.get("subject") or "")
+
+
+def _subject_token(subject: str, prefix: str) -> Optional[str]:
+    """Extrai o identificador interno usado para ligar ícone e etiqueta."""
+
+    if not subject.startswith(prefix):
+        return None
+    token = subject[len(prefix) :].strip()
+    return token or None
+
+
+def _rect_tuple(rect: pymupdf.Rect) -> tuple[float, float, float, float]:
+    normalized = pymupdf.Rect(rect)
+    normalized.normalize()
+    return (normalized.x0, normalized.y0, normalized.x1, normalized.y1)
+
+
+def _union_rect(first: pymupdf.Rect, second: pymupdf.Rect) -> pymupdf.Rect:
+    return pymupdf.Rect(
+        min(first.x0, second.x0),
+        min(first.y0, second.y0),
+        max(first.x1, second.x1),
+        max(first.y1, second.y1),
+    )
+
+
+def _pdf_number_list(value: str) -> list[float]:
+    return [
+        float(item)
+        for item in re.findall(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)", value)
+    ]
+
+
+def _scale_file_attachment_appearance(
+    document: pymupdf.Document,
+    page: pymupdf.Page,
+    annotation: pymupdf.Annot,
+    target_rect: pymupdf.Rect,
+) -> None:
+    """Redimensiona o desenho e a área clicável do ícone FileAttachment.
+
+    Alterar apenas ``Annot.rect`` não aumenta o desenho normalizado do ícone.
+    Por isso, esta função escala o appearance stream e atualiza diretamente o
+    retângulo PDF da anotação.
+    """
+
+    target = pymupdf.Rect(target_rect)
+    target.normalize()
+    if target.is_empty or target.width <= 0 or target.height <= 0:
+        raise ValueError("O tamanho escolhido para o ícone não é válido.")
+
+    ap_type, ap_reference = document.xref_get_key(annotation.xref, "AP/N")
+    if ap_type != "xref":
+        raise ValueError("A anotação não contém uma aparência normal válida.")
+    ap_xref = int(ap_reference.split()[0])
+
+    bbox_type, bbox_value = document.xref_get_key(ap_xref, "BBox")
+    bbox_values = _pdf_number_list(bbox_value) if bbox_type == "array" else []
+    if len(bbox_values) < 4:
+        raise ValueError("Não foi possível interpretar a aparência do ícone.")
+
+    bbox = pymupdf.Rect(*bbox_values[:4])
+    bbox.normalize()
+    if bbox.is_empty or bbox.width <= 0 or bbox.height <= 0:
+        raise ValueError("A aparência original do ícone tem dimensões inválidas.")
+
+    original_stream = document.xref_stream(ap_xref)
+    if not original_stream:
+        raise ValueError("A aparência original do ícone está vazia.")
+
+    scale_x = target.width / bbox.width
+    scale_y = target.height / bbox.height
+    translate_x = -bbox.x0 * scale_x
+    translate_y = -bbox.y0 * scale_y
+    scaled_stream = (
+        (
+            "q\n"
+            f"{scale_x:.8f} 0 0 {scale_y:.8f} "
+            f"{translate_x:.8f} {translate_y:.8f} cm\n"
+        ).encode("ascii")
+        + original_stream
+        + b"\nQ\n"
+    )
+
+    pdf_rect = target * ~page.transformation_matrix
+    pdf_rect.normalize()
+    document.xref_set_key(
+        annotation.xref,
+        "Rect",
+        (
+            f"[{pdf_rect.x0:.8f} {pdf_rect.y0:.8f} "
+            f"{pdf_rect.x1:.8f} {pdf_rect.y1:.8f}]"
+        ),
+    )
+    document.xref_set_key(
+        ap_xref,
+        "BBox",
+        f"[0 0 {target.width:.8f} {target.height:.8f}]",
+    )
+    document.xref_set_key(ap_xref, "Matrix", "[1 0 0 1 0 0]")
+    document.update_stream(ap_xref, scaled_stream)
+
+
+def _text_width(text: str, fontname: str, fontsize: float) -> float:
+    try:
+        return float(
+            pymupdf.get_text_length(text, fontname=fontname, fontsize=fontsize)
+        )
+    except Exception:
+        return max(0.0, len(text) * fontsize * 0.58)
+
+
+def _split_word_to_width(
+    word: str,
+    max_width: float,
+    fontname: str,
+    fontsize: float,
+) -> list[str]:
+    if not word:
+        return [""]
+    pieces: list[str] = []
+    current = ""
+    for character in word:
+        candidate = current + character
+        if current and _text_width(candidate, fontname, fontsize) > max_width:
+            pieces.append(current)
+            current = character
+        else:
+            current = candidate
+    if current:
+        pieces.append(current)
+    return pieces or [word]
+
+
+def _wrap_label_text(
+    text: str,
+    max_width: float,
+    fontname: str,
+    fontsize: float,
+) -> list[str]:
+    """Quebra a descrição sem omitir conteúdo."""
+
+    source_lines = text.splitlines() or [text]
+    output: list[str] = []
+
+    for source_line in source_lines:
+        words = source_line.split()
+        if not words:
+            output.append("")
+            continue
+
+        expanded_words: list[str] = []
+        for word in words:
+            if _text_width(word, fontname, fontsize) <= max_width:
+                expanded_words.append(word)
+            else:
+                expanded_words.extend(
+                    _split_word_to_width(word, max_width, fontname, fontsize)
+                )
+
+        current = ""
+        for word in expanded_words:
+            candidate = word if not current else f"{current} {word}"
+            if current and _text_width(candidate, fontname, fontsize) > max_width:
+                output.append(current)
+                current = word
+            else:
+                current = candidate
+        if current:
+            output.append(current)
+
+    return output or [text]
+
+
+def _calculate_attachment_layout(
+    page: pymupdf.Page,
+    displayed_x: float,
+    displayed_y: float,
+    icon_size: float,
+    description: str,
+    show_label: bool,
+) -> AttachmentLayout:
+    """Calcula o ícone e a etiqueta na orientação apresentada da página."""
+
+    page_width = float(page.rect.width)
+    page_height = float(page.rect.height)
+    safe_icon_size = min(max(float(icon_size), 16.0), page_width, page_height)
+
+    icon_x = min(max(0.0, displayed_x), max(0.0, page_width - safe_icon_size))
+    icon_y = min(max(0.0, displayed_y), max(0.0, page_height - safe_icon_size))
+    icon_rect = pymupdf.Rect(
+        icon_x,
+        icon_y,
+        icon_x + safe_icon_size,
+        icon_y + safe_icon_size,
+    )
+
+    if not show_label or not description.strip():
+        return AttachmentLayout(
+            icon_rect=_rect_tuple(icon_rect),
+            label_rect=None,
+            label_text="",
+            label_font_size=0.0,
+        )
+
+    font_size = min(
+        LABEL_MAX_FONT_SIZE,
+        max(LABEL_MIN_FONT_SIZE, safe_icon_size * 0.38),
+    )
+    maximum_label_width = min(
+        LABEL_MAX_WIDTH,
+        max(
+            LABEL_MIN_WIDTH,
+            page_width - safe_icon_size - LABEL_GAP - 4.0,
+        ),
+    )
+    maximum_text_width = max(24.0, maximum_label_width - 2 * LABEL_PADDING_X)
+    label_lines = _wrap_label_text(
+        description.strip(),
+        maximum_text_width,
+        LABEL_FONT_NAME,
+        font_size,
+    )
+    wrapped_text = "\n".join(label_lines)
+    widest_line = max(
+        (_text_width(line, LABEL_FONT_NAME, font_size) for line in label_lines),
+        default=LABEL_MIN_WIDTH,
+    )
+    label_width = min(
+        maximum_label_width,
+        max(LABEL_MIN_WIDTH, widest_line + 2 * LABEL_PADDING_X),
+    )
+    line_height = font_size * 1.24
+    label_height = max(
+        font_size * 1.65,
+        len(label_lines) * line_height + 2 * LABEL_PADDING_Y,
+    )
+    label_height = min(label_height, page_height)
+
+    right_x = icon_rect.x1 + LABEL_GAP
+    left_x = icon_rect.x0 - LABEL_GAP - label_width
+    if right_x + label_width <= page_width:
+        label_x = right_x
+    elif left_x >= 0:
+        label_x = left_x
+    else:
+        label_x = min(max(0.0, right_x), max(0.0, page_width - label_width))
+
+    label_y = icon_rect.y0 + (safe_icon_size - label_height) / 2
+    label_y = min(max(0.0, label_y), max(0.0, page_height - label_height))
+    label_rect = pymupdf.Rect(
+        label_x,
+        label_y,
+        label_x + label_width,
+        label_y + label_height,
+    )
+
+    return AttachmentLayout(
+        icon_rect=_rect_tuple(icon_rect),
+        label_rect=_rect_tuple(label_rect),
+        label_text=wrapped_text,
+        label_font_size=font_size,
+    )
+
+
+def _add_visible_label_annotation(
+    page: pymupdf.Page,
+    display_rect: pymupdf.Rect,
+    text: str,
+    fontsize: float,
+    token: str,
+) -> pymupdf.Annot:
+    """Cria a etiqueta visível que acompanha o ícone de anexo."""
+
+    pdf_rect = pymupdf.Rect(display_rect) * page.derotation_matrix
+    pdf_rect.normalize()
+    kwargs = dict(
+        fontsize=fontsize,
+        text_color=LABEL_TEXT_COLOR,
+        fill_color=LABEL_FILL_COLOR,
+        opacity=LABEL_OPACITY,
+        align=getattr(pymupdf, "TEXT_ALIGN_CENTER", 1),
+        rotate=int(page.rotation or 0),
+    )
+    try:
+        label = page.add_freetext_annot(
+            pdf_rect,
+            text,
+            fontname=LABEL_FONT_NAME,
+            **kwargs,
+        )
+    except Exception:
+        label = page.add_freetext_annot(
+            pdf_rect,
+            text,
+            fontname=LABEL_FONT_FALLBACK,
+            **kwargs,
+        )
+    label.set_info(
+        title="Descrição do anexo PDF",
+        subject=f"{LABEL_SUBJECT_PREFIX}{token}",
+        content=text,
+    )
+    label.update()
+    return label
 
 
 def _safe_attachment_metadata(annotation: pymupdf.Annot) -> tuple[str, str]:
@@ -162,21 +509,44 @@ def _safe_attachment_metadata(annotation: pymupdf.Annot) -> tuple[str, str]:
 
 
 def _collect_attachment_regions(page: pymupdf.Page) -> list[AttachmentRegion]:
-    """Recolhe as áreas das anotações FileAttachment da página."""
+    """Recolhe ícones e etiquetas associadas para deteção do clique."""
 
     regions: list[AttachmentRegion] = []
+    label_rects: dict[str, pymupdf.Rect] = {}
+
+    all_annotations = page.annots()
+    if all_annotations is not None:
+        for annotation in all_annotations:
+            try:
+                token = _subject_token(
+                    _annotation_subject(annotation),
+                    LABEL_SUBJECT_PREFIX,
+                )
+                if token:
+                    label_rects[token] = pymupdf.Rect(annotation.rect)
+            except Exception:
+                continue
+
     annotations = page.annots(types=[FILE_ATTACHMENT_TYPE])
     if annotations is None:
         return regions
 
     for annotation in annotations:
         try:
-            rect = annotation.rect
+            icon_rect = pymupdf.Rect(annotation.rect)
             filename, description = _safe_attachment_metadata(annotation)
+            token = _subject_token(
+                _annotation_subject(annotation),
+                ATTACHMENT_SUBJECT_PREFIX,
+            )
+            hit_rect = pymupdf.Rect(icon_rect)
+            if token and token in label_rects:
+                hit_rect = _union_rect(hit_rect, label_rects[token])
             regions.append(
                 AttachmentRegion(
                     annotation_xref=annotation.xref,
-                    rect=(rect.x0, rect.y0, rect.x1, rect.y1),
+                    icon_rect=_rect_tuple(icon_rect),
+                    hit_rect=_rect_tuple(hit_rect),
                     filename=filename,
                     description=description,
                 )
@@ -197,25 +567,29 @@ def _find_attachment_region(
     """Encontra a anotação existente sob um ponto da página apresentada."""
 
     pdf_point = pymupdf.Point(display_x, display_y) * derotation_matrix
-    matches: list[tuple[float, AttachmentRegion]] = []
+    matches: list[tuple[int, float, AttachmentRegion]] = []
 
     for region in regions:
-        rect = pymupdf.Rect(region.rect)
+        icon_rect = pymupdf.Rect(region.icon_rect)
+        hit_rect = pymupdf.Rect(region.hit_rect)
         expanded = pymupdf.Rect(
-            rect.x0 - ANNOTATION_HIT_MARGIN,
-            rect.y0 - ANNOTATION_HIT_MARGIN,
-            rect.x1 + ANNOTATION_HIT_MARGIN,
-            rect.y1 + ANNOTATION_HIT_MARGIN,
+            hit_rect.x0 - ANNOTATION_HIT_MARGIN,
+            hit_rect.y0 - ANNOTATION_HIT_MARGIN,
+            hit_rect.x1 + ANNOTATION_HIT_MARGIN,
+            hit_rect.y1 + ANNOTATION_HIT_MARGIN,
         )
         if expanded.contains(pdf_point):
-            matches.append((max(rect.width * rect.height, 0.0), region))
+            priority = 0 if icon_rect.contains(pdf_point) else 1
+            matches.append(
+                (priority, max(hit_rect.width * hit_rect.height, 0.0), region)
+            )
 
     if not matches:
         return None
 
-    # Caso existam anotações sobrepostas, escolhe a de menor área.
-    matches.sort(key=lambda item: item[0])
-    return matches[0][1]
+    # Dá prioridade ao próprio ícone e, em caso de sobreposição, à menor área.
+    matches.sort(key=lambda item: (item[0], item[1]))
+    return matches[0][2]
 
 
 def _extract_attachment(page: pymupdf.Page, annotation_xref: int) -> AttachmentPayload:
@@ -375,7 +749,10 @@ class EmbeddedPdfViewer(tk.Toplevel):
         self.page_text = tk.StringVar(value="")
         self.zoom_text = tk.StringVar(value="115%")
         self.status_text = tk.StringVar(
-            value="PDF incorporado aberto. Duplo clique noutro ícone para abrir um anexo interno."
+            value=(
+                "PDF incorporado aberto. Duplo clique noutro ícone ou na respetiva "
+                "descrição para abrir um anexo interno."
+            )
         )
 
         self.title(f"PDF incorporado - {self.filename}")
@@ -697,7 +1074,8 @@ class EmbeddedPdfViewer(tk.Toplevel):
             return
         self.canvas.configure(cursor="hand2")
         self.status_text.set(
-            f"Duplo clique para abrir o ficheiro incorporado: {region.filename}"
+            f"Duplo clique no ícone ou na descrição para abrir: "
+            f"{region.description} ({region.filename})"
         )
 
     def _on_mouse_leave(self, _event: tk.Event) -> None:
@@ -809,12 +1187,14 @@ class PdfAttachmentEditor(tk.Tk):
         self.zoom_text = tk.StringVar(value="125%")
         self.status_text = tk.StringVar(
             value=(
-                "Abra um PDF. Duplo clique num ícone para abrir o anexo, "
-                "ou fora de um ícone para adicionar outro PDF."
+                "Abra um PDF. Duplo clique num ícone ou na descrição para abrir "
+                "o anexo; noutro ponto, para adicionar um PDF."
             )
         )
         self.icon_name = tk.StringVar(value="Paperclip")
+        self.icon_size = tk.StringVar(value=str(DEFAULT_ICON_SIZE))
         self.default_description = tk.StringVar(value="Fluxo")
+        self.show_description = tk.BooleanVar(value=True)
 
         self._build_ui()
         self._bind_shortcuts()
@@ -881,14 +1261,34 @@ class PdfAttachmentEditor(tk.Tk):
         options = ttk.Frame(self, padding=(8, 0, 8, 7))
         options.pack(side=tk.TOP, fill=tk.X)
 
-        ttk.Label(options, text="Descrição do novo anexo:").pack(side=tk.LEFT)
-        ttk.Entry(options, textvariable=self.default_description, width=28).pack(
-            side=tk.LEFT, padx=(5, 14)
-        )
+        description_row = ttk.Frame(options)
+        description_row.pack(side=tk.TOP, fill=tk.X)
 
-        ttk.Label(options, text="Ícone:").pack(side=tk.LEFT)
+        ttk.Label(description_row, text="Descrição / texto visível:").pack(
+            side=tk.LEFT
+        )
+        ttk.Entry(
+            description_row,
+            textvariable=self.default_description,
+            width=36,
+        ).pack(
+            side=tk.LEFT,
+            fill=tk.X,
+            expand=True,
+            padx=(5, 14),
+        )
+        ttk.Checkbutton(
+            description_row,
+            text="Mostrar junto ao ícone",
+            variable=self.show_description,
+        ).pack(side=tk.LEFT)
+
+        appearance_row = ttk.Frame(options)
+        appearance_row.pack(side=tk.TOP, fill=tk.X, pady=(5, 0))
+
+        ttk.Label(appearance_row, text="Ícone:").pack(side=tk.LEFT)
         icon_combo = ttk.Combobox(
-            options,
+            appearance_row,
             textvariable=self.icon_name,
             values=SUPPORTED_ICONS,
             width=12,
@@ -896,13 +1296,26 @@ class PdfAttachmentEditor(tk.Tk):
         )
         icon_combo.pack(side=tk.LEFT, padx=(5, 14))
 
+        ttk.Label(appearance_row, text="Tamanho:").pack(side=tk.LEFT)
+        size_combo = ttk.Combobox(
+            appearance_row,
+            textvariable=self.icon_size,
+            values=tuple(str(value) for value in SUPPORTED_ICON_SIZES),
+            width=5,
+            state="readonly",
+        )
+        size_combo.pack(side=tk.LEFT, padx=(5, 4))
+        ttk.Label(appearance_row, text="pt").pack(side=tk.LEFT, padx=(0, 14))
+
         ttk.Label(
             options,
             text=(
-                "Duplo clique num ícone: abrir. "
+                "Duplo clique no ícone ou no texto: abrir. "
                 "Duplo clique noutro ponto: incorporar um novo PDF."
             ),
-        ).pack(side=tk.LEFT)
+            wraplength=700,
+            justify=tk.LEFT,
+        ).pack(side=tk.TOP, fill=tk.X, pady=(5, 0))
 
         viewer = ttk.Frame(self)
         viewer.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -1056,7 +1469,8 @@ class PdfAttachmentEditor(tk.Tk):
 
             self.after_idle(self.fit_width)
             self._set_status(
-                "PDF aberto. Duplo clique num ícone para abrir o anexo, ou fora de um ícone para adicionar outro PDF."
+                "PDF aberto. Duplo clique num ícone ou na descrição para abrir "
+                "o anexo; noutro ponto, para adicionar um PDF."
             )
         except Exception as exc:
             if new_doc is not None:
@@ -1194,6 +1608,13 @@ class PdfAttachmentEditor(tk.Tk):
             return
 
         description = self.default_description.get().strip() or attachment_path.stem
+        try:
+            selected_icon_size = int(self.icon_size.get())
+        except (TypeError, ValueError):
+            selected_icon_size = DEFAULT_ICON_SIZE
+
+        attachment_xref: Optional[int] = None
+        label_xref: Optional[int] = None
 
         try:
             attachment_data = attachment_path.read_bytes()
@@ -1202,53 +1623,92 @@ class PdfAttachmentEditor(tk.Tk):
                     raise ValueError("O PDF escolhido não contém páginas.")
 
             page = self.doc.load_page(self.page_number)
-            displayed_x = min(
-                max(0.0, canvas_x / self.zoom),
-                max(0.0, page.rect.width - 18),
+            layout = _calculate_attachment_layout(
+                page,
+                canvas_x / self.zoom,
+                canvas_y / self.zoom,
+                selected_icon_size,
+                description,
+                bool(self.show_description.get()),
             )
-            displayed_y = min(
-                max(0.0, canvas_y / self.zoom),
-                max(0.0, page.rect.height - 18),
-            )
-            displayed_rect = pymupdf.Rect(
-                displayed_x,
-                displayed_y,
-                displayed_x + 18,
-                displayed_y + 18,
-            )
-            pdf_rect = displayed_rect * page.derotation_matrix
+            displayed_icon_rect = pymupdf.Rect(layout.icon_rect)
+            pdf_icon_rect = displayed_icon_rect * page.derotation_matrix
+            pdf_icon_rect.normalize()
+            attachment_token = uuid.uuid4().hex
 
             annotation = page.add_file_annot(
-                pdf_rect.tl,
+                pdf_icon_rect.tl,
                 attachment_data,
                 attachment_path.name,
                 ufilename=attachment_path.name,
                 desc=description,
                 icon=self.icon_name.get(),
             )
-            annotation.set_rect(pdf_rect)
+            attachment_xref = annotation.xref
             annotation.set_info(
                 title="Anexo PDF",
-                subject=description,
+                subject=f"{ATTACHMENT_SUBJECT_PREFIX}{attachment_token}",
                 content=description,
             )
             annotation.update()
 
+            _scale_file_attachment_appearance(
+                self.doc,
+                page,
+                annotation,
+                pdf_icon_rect,
+            )
+
+            # Consolida a aparência personalizada antes de criar outra anotação.
+            page = self.doc.reload_page(page)
+
+            if layout.label_rect is not None:
+                label = _add_visible_label_annotation(
+                    page,
+                    pymupdf.Rect(layout.label_rect),
+                    layout.label_text,
+                    layout.label_font_size,
+                    attachment_token,
+                )
+                label_xref = label.xref
+                page = self.doc.reload_page(page)
+
             self.undo_stack.append(
                 AddedAttachment(
                     page_number=self.page_number,
-                    annotation_xref=annotation.xref,
+                    annotation_xref=attachment_xref,
+                    label_annotation_xref=label_xref,
                     filename=attachment_path.name,
                 )
             )
             self.dirty = True
 
-            self.doc.reload_page(page)
             self._render_current_page()
+            visible_text = (
+                " com a descrição visível"
+                if layout.label_rect is not None
+                else ""
+            )
             self._set_status(
-                f"Anexo incorporado: {attachment_path.name}. Um duplo clique no ícone já o abre nesta aplicação."
+                f"Anexo incorporado com ícone de {selected_icon_size} pt{visible_text}: "
+                f"{attachment_path.name}."
             )
         except Exception as exc:
+            # Evita deixar elementos incompletos quando uma das etapas falha.
+            if self.doc is not None and (attachment_xref or label_xref):
+                try:
+                    cleanup_page = self.doc.load_page(self.page_number)
+                    if label_xref is not None:
+                        label = cleanup_page.load_annot(label_xref)
+                        if label is not None:
+                            cleanup_page.delete_annot(label)
+                    if attachment_xref is not None:
+                        attachment = cleanup_page.load_annot(attachment_xref)
+                        if attachment is not None:
+                            cleanup_page.delete_annot(attachment)
+                    self.doc.reload_page(cleanup_page)
+                except Exception:
+                    pass
             messagebox.showerror(
                 "Erro ao incorporar o PDF",
                 f"Não foi possível adicionar o anexo.\n\n{exc}",
@@ -1268,7 +1728,8 @@ class PdfAttachmentEditor(tk.Tk):
 
         self.canvas.configure(cursor="hand2")
         self._set_status(
-            f"Duplo clique para abrir o ficheiro incorporado: {region.filename}"
+            f"Duplo clique no ícone ou na descrição para abrir: "
+            f"{region.description} ({region.filename})"
         )
 
     def _on_mouse_leave(self, _event: tk.Event) -> None:
@@ -1281,6 +1742,11 @@ class PdfAttachmentEditor(tk.Tk):
         added = self.undo_stack.pop()
         try:
             page = self.doc.load_page(added.page_number)
+            if added.label_annotation_xref is not None:
+                label = page.load_annot(added.label_annotation_xref)
+                if label is not None:
+                    page.delete_annot(label)
+
             annotation = page.load_annot(added.annotation_xref)
             if annotation is None:
                 raise ValueError("A anotação já não existe.")
