@@ -1,17 +1,39 @@
-# Editor e visualizador de anexos PDF - versão 2.1
+# Editor e visualizador de anexos PDF - versão 2.2
 
-## Correção da versão 2.1
+Aplicação local e offline para incorporar PDFs dentro de outro PDF e visualizar os PDFs incorporados sem depender do Adobe Acrobat Reader ou de outro leitor externo.
 
-Ao abrir um PDF incorporado, o zoom inicial é agora calculado apenas depois de a nova janela ter recebido a sua largura real. Isto evita aberturas incorretas, por exemplo a 38%, causadas pelo cálculo prematuro sobre um `Canvas` ainda não dimensionado. O PDF incorporado abre ajustado à largura da respetiva janela.
+## Alteração da versão 2.2
 
+A janela usada para apresentar um PDF incorporado passou a ser uma janela normal e totalmente redimensionável.
 
-Aplicação local e offline para incorporar PDFs dentro de outro PDF e para visualizar os PDFs incorporados sem depender do Adobe Acrobat Reader ou de outro leitor externo.
+Agora é possível:
 
-## Correção da versão 2.1
+- arrastar qualquer margem ou canto da janela;
+- maximizar e restaurar a janela através dos controlos do Windows;
+- mover livremente a janela para outro monitor;
+- continuar a navegar e abrir anexos internos depois do redimensionamento;
+- ajustar automaticamente o conteúdo à nova largura da janela.
 
-A janela de um PDF incorporado espera agora que a área de visualização tenha a sua largura real antes de calcular o zoom inicial. Assim, o documento abre efetivamente com **Ajustar largura**, em vez de usar uma largura temporária muito pequena durante a criação da janela, que podia originar valores próximos de 34% a 38%.
+A janela deixou de ser criada como `transient`, porque em determinados ambientes Windows uma janela transitória pode ser tratada como uma caixa de diálogo e perder os controlos normais de redimensionamento.
 
-O botão **Ajustar largura** continua disponível para voltar a aplicar o cálculo manualmente.
+### Comportamento do zoom durante o redimensionamento
+
+O PDF incorporado abre em modo **Ajustar largura**.
+
+Enquanto esse modo estiver ativo:
+
+1. o utilizador redimensiona ou maximiza a janela;
+2. a aplicação aguarda brevemente pelo fim do gesto;
+3. o zoom é recalculado com a nova largura disponível;
+4. a página volta a ocupar a largura da janela.
+
+A pequena espera evita renderizar novamente a página a cada píxel durante o arrastamento da moldura.
+
+Quando se usam os botões `+` ou `-`, o ajuste automático é desativado para preservar o zoom manual. O botão **Ajustar largura**, ou o atalho `Ctrl+0`, volta a ativar o acompanhamento automático da largura da janela.
+
+## Correção mantida da versão 2.1
+
+O zoom inicial do PDF incorporado só é calculado depois de a nova janela receber a sua largura real. Isto evita aberturas incorretas, por exemplo a 38%, causadas por um cálculo prematuro sobre um `Canvas` ainda não dimensionado.
 
 ## Comportamento do duplo clique
 
@@ -22,12 +44,15 @@ A aplicação distingue automaticamente dois casos:
 
 Quando o cursor passa sobre um ícone reconhecido, muda para uma mão e a barra de estado mostra o nome do ficheiro incorporado.
 
-## O que faz
+## Funcionalidades
 
 - Abre e apresenta um PDF principal.
 - Deteta anotações PDF do tipo `FileAttachment`.
-- Abre PDFs incorporados diretamente em memória, sem criar ficheiros temporários.
-- Permite navegar, ampliar, reduzir e ajustar à largura o PDF incorporado.
+- Abre PDFs incorporados diretamente em memória, sem ficheiros temporários.
+- Permite redimensionar e maximizar a janela de um PDF incorporado.
+- Permite navegar, ampliar, reduzir e ajustar à largura.
+- Reajusta automaticamente o documento quando a janela muda de largura.
+- Preserva o zoom escolhido manualmente durante posteriores redimensionamentos.
 - Permite guardar uma cópia local do PDF incorporado.
 - Permite abrir anexos dentro de outros PDFs incorporados.
 - Incorpora novos PDFs com os ícones `Paperclip`, `PushPin`, `Tag` ou `Graph`.
@@ -76,26 +101,28 @@ py editor_anexos_pdf.py
 2. Passar o cursor sobre o ícone. O cursor muda para uma mão.
 3. Fazer duplo clique no ícone.
 4. O PDF incorporado abre numa nova janela da própria aplicação.
-5. Nessa janela, usar **Guardar cópia...** quando for necessário extrair o ficheiro.
+5. Redimensionar ou maximizar a janela conforme necessário.
+6. Usar **Guardar cópia...** quando for necessário extrair o ficheiro.
 
-O PDF incorporado é aberto diretamente a partir dos seus bytes internos. Não é necessário instalar um leitor de PDF adicional e não são criados ficheiros temporários para a visualização.
+O PDF incorporado é aberto diretamente a partir dos bytes guardados no documento. Não é necessário instalar um leitor de PDF adicional.
 
 ## Atalhos
 
-Na janela principal:
+### Janela principal
 
 - `Ctrl+O`: abrir PDF
 - `Ctrl+S`: guardar
 - `Ctrl+Shift+S`: guardar como
-- `Ctrl+Z`: remover o último anexo adicionado nesta sessão
+- `Ctrl+Z`: remover o último anexo adicionado na sessão
 - `Page Up` e `Page Down`: mudar de página
 - `Ctrl++` e `Ctrl+-`: ampliar e reduzir
 
-Na janela de visualização de um PDF incorporado:
+### Janela de um PDF incorporado
 
 - `Ctrl+S`: guardar uma cópia do anexo
 - `Page Up` e `Page Down`: mudar de página
-- `Ctrl++` e `Ctrl+-`: ampliar e reduzir
+- `Ctrl++` e `Ctrl+-`: ampliar e reduzir e desativar o ajuste automático
+- `Ctrl+0`: voltar a ajustar à largura e reativar o ajuste automático
 - `Esc`: fechar a janela
 
 ## Criar um executável Windows opcional
@@ -112,7 +139,7 @@ O executável será criado na pasta `dist`.
 ## Limites importantes
 
 - O duplo clique interno funciona com anotações do tipo `FileAttachment`, que é o mesmo tipo criado pela aplicação.
-- Um anexo de outro tipo, sem ícone na página, não pode ser ativado por coordenadas. Esta versão centra-se nos anexos representados por ícones.
+- Um anexo sem ícone na página não pode ser ativado por coordenadas.
 - Se uma anotação contiver um ficheiro que não seja um PDF válido, a aplicação permite guardar uma cópia, mas não o consegue apresentar como PDF.
 - Alterar um PDF assinado digitalmente pode invalidar a assinatura.
 - O PyMuPDF é disponibilizado sob a licença AGPL. A utilização e distribuição da aplicação devem respeitar essa licença.
@@ -123,6 +150,5 @@ A pasta `EXEMPLO` contém `EXEMPLO_COM_ANEXOS.pdf`.
 
 1. Abrir esse PDF na aplicação.
 2. Fazer duplo clique no ícone amarelo do documento principal.
-3. Na janela que se abre, fazer duplo clique no segundo ícone amarelo.
-
-Este exemplo permite testar a abertura de um PDF incorporado e de um segundo PDF incorporado dentro do primeiro.
+3. Redimensionar ou maximizar a janela que se abre.
+4. Fazer duplo clique no segundo ícone amarelo para abrir o anexo interno.
