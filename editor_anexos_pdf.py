@@ -40,7 +40,7 @@ except ImportError as exc:  # pragma: no cover - apenas para arranque sem depend
 
 
 APP_NAME = "Editor e visualizador de anexos PDF"
-APP_VERSION = "2.1"
+APP_VERSION = "2.2"
 SUPPORTED_ICONS = ("Paperclip", "PushPin", "Tag", "Graph")
 MIN_ZOOM = 0.25
 MAX_ZOOM = 5.0
@@ -50,6 +50,7 @@ INITIAL_FIT_RETRY_MS = 50
 INITIAL_FIT_MAX_ATTEMPTS = 20
 INITIAL_FIT_MIN_CANVAS_WIDTH = 350
 INITIAL_FIT_MIN_CANVAS_HEIGHT = 250
+RESIZE_FIT_DELAY_MS = 160
 FILE_ATTACHMENT_TYPE = getattr(pymupdf, "PDF_ANNOT_FILE_ATTACHMENT", 17)
 
 
@@ -315,6 +316,9 @@ class EmbeddedPdfViewer(tk.Toplevel):
         self._initial_fit_pending = True
         self._initial_fit_attempts = 0
         self._initial_fit_after_id: Optional[str] = None
+        self._fit_width_on_resize = True
+        self._resize_fit_after_id: Optional[str] = None
+        self._last_canvas_size: tuple[int, int] = (0, 0)
 
         self.page_text = tk.StringVar(value="")
         self.zoom_text = tk.StringVar(value="115%")
@@ -325,7 +329,11 @@ class EmbeddedPdfViewer(tk.Toplevel):
         self.title(f"PDF incorporado - {self.filename}")
         self.geometry("1040x780")
         self.minsize(700, 520)
-        self.transient(master)
+        self.resizable(True, True)
+
+        # Esta janela é um visualizador de documentos, não uma caixa de diálogo.
+        # Não a marcar como transient preserva os controlos normais da janela no
+        # Windows, incluindo maximizar e redimensionar pelas margens.
 
         self._build_ui()
         self._bind_shortcuts()
@@ -404,7 +412,7 @@ class EmbeddedPdfViewer(tk.Toplevel):
             xscrollcommand=horizontal_scroll.set,
         )
 
-        self.canvas.bind("<Configure>", self._on_initial_canvas_configure, add="+")
+        self.canvas.bind("<Configure>", self._on_canvas_configure, add="+")
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
         self.canvas.bind("<Motion>", self._on_mouse_move)
         self.canvas.bind("<Leave>", self._on_mouse_leave)
@@ -427,6 +435,7 @@ class EmbeddedPdfViewer(tk.Toplevel):
         self.bind("<Control-plus>", lambda _event: self.zoom_in())
         self.bind("<Control-equal>", lambda _event: self.zoom_in())
         self.bind("<Control-minus>", lambda _event: self.zoom_out())
+        self.bind("<Control-0>", lambda _event: self.fit_width())
         self.bind("<Escape>", lambda _event: self._on_close())
 
     def _on_initial_map(self, event: tk.Event) -> None:
@@ -435,16 +444,32 @@ class EmbeddedPdfViewer(tk.Toplevel):
         if event.widget is self and self._initial_fit_pending:
             self._schedule_initial_fit(20)
 
-    def _on_initial_canvas_configure(self, event: tk.Event) -> None:
-        """Usa o primeiro tamanho real do Canvas para calcular o zoom inicial."""
+    def _on_canvas_configure(self, event: tk.Event) -> None:
+        """Trata o tamanho inicial e alterações posteriores da área visível."""
 
-        if not self._initial_fit_pending:
+        current_size = (int(event.width), int(event.height))
+        size_changed = current_size != self._last_canvas_size
+        self._last_canvas_size = current_size
+
+        if self._initial_fit_pending:
+            if (
+                event.width >= INITIAL_FIT_MIN_CANVAS_WIDTH
+                and event.height >= INITIAL_FIT_MIN_CANVAS_HEIGHT
+            ):
+                self._schedule_initial_fit(20)
+            return
+
+        if not size_changed or not self._fit_width_on_resize:
             return
         if (
-            event.width >= INITIAL_FIT_MIN_CANVAS_WIDTH
-            and event.height >= INITIAL_FIT_MIN_CANVAS_HEIGHT
+            event.width < INITIAL_FIT_MIN_CANVAS_WIDTH
+            or event.height < INITIAL_FIT_MIN_CANVAS_HEIGHT
         ):
-            self._schedule_initial_fit(20)
+            return
+
+        # Durante o arrastamento das margens podem surgir dezenas de eventos.
+        # O pequeno atraso evita renderizar a mesma página em cada pixel.
+        self._schedule_resize_fit()
 
     def _schedule_initial_fit(self, delay_ms: int = INITIAL_FIT_RETRY_MS) -> None:
         """Agenda ou reagenda, uma única vez, o ajuste inicial à largura."""
@@ -457,6 +482,37 @@ class EmbeddedPdfViewer(tk.Toplevel):
             except tk.TclError:
                 pass
         self._initial_fit_after_id = self.after(delay_ms, self._try_initial_fit_width)
+
+    def _cancel_resize_fit(self) -> None:
+        """Cancela um ajuste à largura ainda pendente."""
+
+        if self._resize_fit_after_id is None:
+            return
+        try:
+            self.after_cancel(self._resize_fit_after_id)
+        except tk.TclError:
+            pass
+        self._resize_fit_after_id = None
+
+    def _schedule_resize_fit(self, delay_ms: int = RESIZE_FIT_DELAY_MS) -> None:
+        """Reagenda o ajuste à largura após o utilizador terminar o resize."""
+
+        if not self._fit_width_on_resize or not self.winfo_exists():
+            return
+        self._cancel_resize_fit()
+        self._resize_fit_after_id = self.after(delay_ms, self._fit_width_after_resize)
+
+    def _fit_width_after_resize(self) -> None:
+        """Aplica o novo zoom à largura usando a geometria final da janela."""
+
+        self._resize_fit_after_id = None
+        if (
+            not self.winfo_exists()
+            or not self.winfo_ismapped()
+            or not self._fit_width_on_resize
+        ):
+            return
+        self._apply_fit_width(preserve_view=True)
 
     def _try_initial_fit_width(self) -> None:
         """Espera pela geometria efetiva do Toplevel antes de ajustar o zoom."""
@@ -497,8 +553,11 @@ class EmbeddedPdfViewer(tk.Toplevel):
             state=tk.NORMAL if self.page_number < len(self.doc) - 1 else tk.DISABLED
         )
 
-    def _render_current_page(self) -> None:
+    def _render_current_page(self, preserve_view: bool = False) -> None:
         try:
+            previous_x = self.canvas.xview()[0] if preserve_view else 0.0
+            previous_y = self.canvas.yview()[0] if preserve_view else 0.0
+
             page = self.doc.load_page(self.page_number)
             pixmap = page.get_pixmap(
                 matrix=pymupdf.Matrix(self.zoom, self.zoom),
@@ -518,8 +577,12 @@ class EmbeddedPdfViewer(tk.Toplevel):
             self.canvas.configure(
                 scrollregion=(0, 0, self.rendered_width, self.rendered_height)
             )
-            self.canvas.xview_moveto(0)
-            self.canvas.yview_moveto(0)
+            if preserve_view:
+                self.canvas.xview_moveto(previous_x)
+                self.canvas.yview_moveto(previous_y)
+            else:
+                self.canvas.xview_moveto(0)
+                self.canvas.yview_moveto(0)
 
             self.page_text.set(f"Página {self.page_number + 1} de {len(self.doc)}")
             self.zoom_text.set(f"{round(self.zoom * 100)}%")
@@ -597,28 +660,47 @@ class EmbeddedPdfViewer(tk.Toplevel):
         if self.page_number <= 0:
             return
         self.page_number -= 1
-        self._render_current_page()
+        if self._fit_width_on_resize:
+            self._apply_fit_width(preserve_view=False)
+        else:
+            self._render_current_page()
 
     def next_page(self) -> None:
         if self.page_number >= len(self.doc) - 1:
             return
         self.page_number += 1
-        self._render_current_page()
+        if self._fit_width_on_resize:
+            self._apply_fit_width(preserve_view=False)
+        else:
+            self._render_current_page()
 
     def zoom_in(self) -> None:
+        self._fit_width_on_resize = False
+        self._cancel_resize_fit()
         self.zoom = min(MAX_ZOOM, self.zoom * ZOOM_STEP)
         self._render_current_page()
 
     def zoom_out(self) -> None:
+        self._fit_width_on_resize = False
+        self._cancel_resize_fit()
         self.zoom = max(MIN_ZOOM, self.zoom / ZOOM_STEP)
         self._render_current_page()
 
-    def fit_width(self) -> None:
+    def _apply_fit_width(self, preserve_view: bool) -> None:
+        """Calcula e aplica o zoom correspondente à largura atual do Canvas."""
+
         self.update_idletasks()
         page = self.doc.load_page(self.page_number)
         available_width = max(200, self.canvas.winfo_width() - 20)
         self.zoom = min(MAX_ZOOM, max(MIN_ZOOM, available_width / page.rect.width))
-        self._render_current_page()
+        self._render_current_page(preserve_view=preserve_view)
+
+    def fit_width(self) -> None:
+        """Ativa o modo de ajuste contínuo à largura da janela."""
+
+        self._fit_width_on_resize = True
+        self._cancel_resize_fit()
+        self._apply_fit_width(preserve_view=True)
 
     def _on_mouse_wheel(self, event: tk.Event) -> None:
         if event.state & 0x0004:
@@ -642,6 +724,7 @@ class EmbeddedPdfViewer(tk.Toplevel):
             except tk.TclError:
                 pass
             self._initial_fit_after_id = None
+        self._cancel_resize_fit()
         try:
             self.doc.close()
         finally:
