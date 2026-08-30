@@ -1,8 +1,34 @@
-# Editor e visualizador de anexos PDF - versão 2.5
+# Editor e visualizador de anexos PDF - versão 2.6
 
 Aplicação local e offline para incorporar PDFs dentro de outro PDF e visualizar os ficheiros incorporados sem depender do Adobe Acrobat Reader ou de outro leitor externo.
 
-## Novidades da versão 2.5
+## Novidades da versão 2.6
+
+### Mover e redimensionar anexos diretamente na página
+
+Depois de inserir um PDF, o ícone ou snapshot fica automaticamente selecionado. A seleção é identificada por um contorno azul e por quatro quadrados nos cantos.
+
+É possível:
+
+- arrastar o ícone, o snapshot ou a descrição para mover o conjunto;
+- arrastar qualquer um dos quatro quadrados para redimensionar;
+- manter automaticamente a proporção do ícone ou snapshot;
+- continuar a ajustar o mesmo anexo antes de guardar;
+- clicar noutro anexo para o selecionar e editar;
+- clicar numa zona vazia ou premir `Esc` para remover a seleção.
+
+Quando existe uma descrição visível, esta é movida juntamente com o ícone ou snapshot. Durante um redimensionamento, a aplicação reposiciona a etiqueta junto ao objeto e procura mantê-la dentro dos limites da página.
+
+O movimento ou redimensionamento só é aplicado ao PDF quando o botão do rato é libertado. O contorno azul e os quadrados são apenas controlos da aplicação e não aparecem no PDF guardado.
+
+O comportamento do duplo clique não mudou:
+
+- duplo clique sobre um anexo: abre o PDF incorporado;
+- duplo clique numa zona vazia: insere um novo PDF.
+
+O redimensionamento é proporcional para evitar deformar o snapshot ou o desenho do ícone. O objeto também é limitado às margens da página.
+
+## Funcionalidades introduzidas na versão 2.5
 
 ### Descrição realmente opcional
 
@@ -107,6 +133,10 @@ A etiqueta:
 - Permite deixar a descrição completamente vazia.
 - Apresenta uma descrição opcional numa etiqueta visível.
 - Permite abrir o anexo através de duplo clique no ícone, snapshot ou etiqueta.
+- Seleciona automaticamente o anexo acabado de inserir.
+- Permite mover um ícone, snapshot e respetiva descrição por arrastamento.
+- Permite redimensionar proporcionalmente através de quatro controlos nos cantos.
+- Permite selecionar e editar também anexos existentes do tipo `FileAttachment`.
 - Mantém a função para anular o último anexo e a respetiva aparência.
 - Guarda o resultado num novo PDF, sem substituir o original.
 - Usa um ícone próprio na aplicação e no executável Windows.
@@ -161,7 +191,24 @@ py editor_anexos_pdf.py
 6. Escolher o tamanho pretendido.
 7. Fazer duplo clique numa posição sem anexo.
 8. Escolher o PDF que será incorporado.
-9. Premir **Guardar como...**.
+9. O novo anexo fica selecionado com um contorno azul.
+10. Arrastar o objeto para o mover, quando necessário.
+11. Arrastar um dos quatro quadrados dos cantos para o redimensionar.
+12. Premir **Guardar como...**.
+
+### Selecionar, mover e redimensionar
+
+Para editar um anexo já colocado:
+
+1. Fazer um único clique no ícone, snapshot ou descrição.
+2. Arrastar dentro da área selecionada para mover todo o conjunto.
+3. Arrastar um quadrado de canto para alterar o tamanho.
+4. Libertar o botão do rato para aplicar a alteração ao PDF.
+5. Fazer um clique numa área vazia, ou premir `Esc`, para retirar a seleção.
+
+Durante o arrastamento, a aplicação apresenta uma pré-visualização através do contorno. A página é renderizada novamente quando o botão do rato é libertado.
+
+A descrição visível mantém o seu tamanho durante o resize do ícone ou snapshot, mas é reposicionada automaticamente para evitar sobreposição e para permanecer, sempre que possível, dentro da página.
 
 ### Resultado com descrição vazia
 
@@ -233,6 +280,7 @@ Quando são usados os botões `+` ou `-`, o ajuste automático é desativado par
 - `Ctrl+Z`: remover o último anexo adicionado na sessão
 - `Page Up` e `Page Down`: mudar de página
 - `Ctrl++` e `Ctrl+-`: ampliar e reduzir
+- `Esc`: retirar a seleção do anexo atual
 
 ### Janela de um PDF incorporado
 
@@ -290,6 +338,11 @@ As pastas `build`, `dist` e o ficheiro `EditorAnexosPDF.spec` podem ser removido
 
 - O snapshot utiliza apenas a primeira página do PDF incorporado.
 - Um snapshot de maior resolução aumenta o tamanho do PDF final.
+- Redimensionar um snapshot já inserido altera o seu tamanho visual, mas não volta a renderizar a imagem. Uma ampliação muito grande pode reduzir a nitidez; nesse caso, deve escolher inicialmente uma resolução maior.
+- O redimensionamento mantém a proporção original e não permite deformação livre.
+- O ícone ou snapshot e a descrição são mantidos dentro dos limites da página.
+- A descrição mantém o seu tamanho quando o ícone ou snapshot é redimensionado.
+- O resize de anotações criadas por outras aplicações depende da existência de um `appearance stream` PDF válido. Os anexos criados por esta aplicação são totalmente compatíveis.
 - O duplo clique interno funciona com anotações do tipo `FileAttachment`, que é o mesmo tipo criado pela aplicação.
 - Noutros leitores de PDF, o gesto exato para abrir um anexo depende do próprio leitor.
 - A etiqueta de descrição é associada ao anexo pela aplicação. Em leitores externos, o ícone ou snapshot continua a ser a área principal da anotação.

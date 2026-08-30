@@ -10,6 +10,8 @@ Funcionamento principal:
 - permite representar o anexo por um ícone normalizado ou por um snapshot da
   primeira página do PDF incorporado;
 - permite apresentar uma descrição opcional numa etiqueta visível e clicável;
+- permite selecionar, arrastar e redimensionar proporcionalmente o ícone ou
+  snapshot, movendo em conjunto a eventual descrição visível;
 - permite guardar uma nova cópia do PDF principal e extrair uma cópia dos
   PDFs incorporados.
 
@@ -47,7 +49,7 @@ except ImportError as exc:  # pragma: no cover - apenas para arranque sem depend
 
 
 APP_NAME = "Editor e visualizador de anexos PDF"
-APP_VERSION = "2.5"
+APP_VERSION = "2.6"
 ICON_FILENAME = "editor_visualizador_anexos_pdf.ico"
 SNAPSHOT_OPTION = "Sem ícone (snapshot)"
 SUPPORTED_ICONS = ("Paperclip", "PushPin", "Tag", "Graph")
@@ -83,6 +85,14 @@ INITIAL_FIT_MIN_CANVAS_WIDTH = 350
 INITIAL_FIT_MIN_CANVAS_HEIGHT = 250
 RESIZE_FIT_DELAY_MS = 160
 FILE_ATTACHMENT_TYPE = getattr(pymupdf, "PDF_ANNOT_FILE_ATTACHMENT", 17)
+SELECTION_OUTLINE_COLOR = "#0a73d9"
+SELECTION_GROUP_COLOR = "#0755a1"
+SELECTION_HANDLE_FILL = "#ffffff"
+SELECTION_HANDLE_OUTLINE = "#0755a1"
+SELECTION_HANDLE_SIZE_PX = 10
+SELECTION_LINE_WIDTH_PX = 2
+DRAG_START_THRESHOLD_PX = 3
+MIN_ATTACHMENT_SIDE_POINTS = 16.0
 
 
 def _resource_path(filename: str) -> Path:
@@ -153,6 +163,8 @@ class AttachmentRegion:
     hit_rect: tuple[float, float, float, float]
     filename: str
     description: str
+    label_annotation_xref: Optional[int]
+    label_rect: Optional[tuple[float, float, float, float]]
 
 
 @dataclass(frozen=True)
@@ -172,6 +184,26 @@ class AttachmentLayout:
     label_rect: Optional[tuple[float, float, float, float]]
     label_text: str
     label_font_size: float
+
+
+@dataclass
+class AttachmentDragState:
+    """Estado temporário de uma operação de arrastar ou redimensionar."""
+
+    mode: str
+    resize_handle: Optional[str]
+    page_number: int
+    annotation_xref: int
+    label_annotation_xref: Optional[int]
+    start_display_x: float
+    start_display_y: float
+    start_canvas_x: float
+    start_canvas_y: float
+    start_icon_rect: tuple[float, float, float, float]
+    start_label_rect: Optional[tuple[float, float, float, float]]
+    preview_icon_rect: tuple[float, float, float, float]
+    preview_label_rect: Optional[tuple[float, float, float, float]]
+    moved: bool = False
 
 
 def _annotation_subject(annotation: pymupdf.Annot) -> str:
@@ -206,6 +238,236 @@ def _union_rect(first: pymupdf.Rect, second: pymupdf.Rect) -> pymupdf.Rect:
         max(first.x1, second.x1),
         max(first.y1, second.y1),
     )
+
+
+def _shift_rect(rect: pymupdf.Rect, dx: float, dy: float) -> pymupdf.Rect:
+    source = pymupdf.Rect(rect)
+    return pymupdf.Rect(
+        source.x0 + dx,
+        source.y0 + dy,
+        source.x1 + dx,
+        source.y1 + dy,
+    )
+
+
+def _display_rect_from_pdf_rect(
+    page: pymupdf.Page,
+    pdf_rect: pymupdf.Rect,
+) -> pymupdf.Rect:
+    """Converte um retângulo de anotação para a orientação apresentada."""
+
+    display_rect = pymupdf.Rect(pdf_rect) * page.rotation_matrix
+    display_rect.normalize()
+    return display_rect
+
+
+def _pdf_rect_from_display_rect(
+    page: pymupdf.Page,
+    display_rect: pymupdf.Rect,
+) -> pymupdf.Rect:
+    """Converte um retângulo visível para coordenadas da página não rodada."""
+
+    pdf_rect = pymupdf.Rect(display_rect) * page.derotation_matrix
+    pdf_rect.normalize()
+    return pdf_rect
+
+
+def _clamp_group_translation(
+    page_rect: pymupdf.Rect,
+    icon_rect: pymupdf.Rect,
+    label_rect: Optional[pymupdf.Rect],
+    dx: float,
+    dy: float,
+) -> tuple[float, float]:
+    """Limita uma deslocação para manter o conjunto dentro da página."""
+
+    bounds = pymupdf.Rect(icon_rect)
+    if label_rect is not None:
+        bounds = _union_rect(bounds, pymupdf.Rect(label_rect))
+
+    minimum_dx = page_rect.x0 - bounds.x0
+    maximum_dx = page_rect.x1 - bounds.x1
+    minimum_dy = page_rect.y0 - bounds.y0
+    maximum_dy = page_rect.y1 - bounds.y1
+
+    if minimum_dx > maximum_dx:
+        safe_dx = 0.0
+    else:
+        safe_dx = min(max(dx, minimum_dx), maximum_dx)
+
+    if minimum_dy > maximum_dy:
+        safe_dy = 0.0
+    else:
+        safe_dy = min(max(dy, minimum_dy), maximum_dy)
+
+    return safe_dx, safe_dy
+
+
+def _label_side(
+    icon_rect: pymupdf.Rect,
+    label_rect: pymupdf.Rect,
+) -> str:
+    """Determina o lado visual atual de uma etiqueta."""
+
+    icon = pymupdf.Rect(icon_rect)
+    label = pymupdf.Rect(label_rect)
+    tolerance = 1.0
+    if label.x0 >= icon.x1 - tolerance:
+        return "right"
+    if label.x1 <= icon.x0 + tolerance:
+        return "left"
+    if label.y0 >= icon.y1 - tolerance:
+        return "below"
+    if label.y1 <= icon.y0 + tolerance:
+        return "above"
+
+    horizontal_distance = abs(
+        ((label.x0 + label.x1) / 2) - ((icon.x0 + icon.x1) / 2)
+    )
+    vertical_distance = abs(
+        ((label.y0 + label.y1) / 2) - ((icon.y0 + icon.y1) / 2)
+    )
+    if horizontal_distance >= vertical_distance:
+        return "right" if label.x0 >= icon.x0 else "left"
+    return "below" if label.y0 >= icon.y0 else "above"
+
+
+def _position_label_near_icon(
+    page_rect: pymupdf.Rect,
+    icon_rect: pymupdf.Rect,
+    original_label_rect: pymupdf.Rect,
+    preferred_side: Optional[str] = None,
+) -> pymupdf.Rect:
+    """Reposiciona a etiqueta junto ao objeto sem alterar o seu tamanho."""
+
+    page_bounds = pymupdf.Rect(page_rect)
+    icon = pymupdf.Rect(icon_rect)
+    label = pymupdf.Rect(original_label_rect)
+    label_width = max(label.width, 1.0)
+    label_height = max(label.height, 1.0)
+    side = preferred_side or _label_side(icon, label)
+
+    available_space = {
+        "right": page_bounds.x1 - icon.x1 - LABEL_GAP,
+        "left": icon.x0 - page_bounds.x0 - LABEL_GAP,
+        "below": page_bounds.y1 - icon.y1 - LABEL_GAP,
+        "above": icon.y0 - page_bounds.y0 - LABEL_GAP,
+    }
+    required_space = {
+        "right": label_width,
+        "left": label_width,
+        "below": label_height,
+        "above": label_height,
+    }
+
+    order = [side]
+    for candidate in sorted(
+        ("right", "left", "below", "above"),
+        key=lambda item: available_space[item] - required_space[item],
+        reverse=True,
+    ):
+        if candidate not in order:
+            order.append(candidate)
+
+    selected_side = order[0]
+    for candidate in order:
+        if available_space[candidate] >= required_space[candidate]:
+            selected_side = candidate
+            break
+
+    if selected_side == "right":
+        x0 = icon.x1 + LABEL_GAP
+        y0 = icon.y0 + (icon.height - label_height) / 2
+    elif selected_side == "left":
+        x0 = icon.x0 - LABEL_GAP - label_width
+        y0 = icon.y0 + (icon.height - label_height) / 2
+    elif selected_side == "below":
+        x0 = icon.x0 + (icon.width - label_width) / 2
+        y0 = icon.y1 + LABEL_GAP
+    else:
+        x0 = icon.x0 + (icon.width - label_width) / 2
+        y0 = icon.y0 - LABEL_GAP - label_height
+
+    x0 = min(
+        max(page_bounds.x0, x0),
+        max(page_bounds.x0, page_bounds.x1 - label_width),
+    )
+    y0 = min(
+        max(page_bounds.y0, y0),
+        max(page_bounds.y0, page_bounds.y1 - label_height),
+    )
+    return pymupdf.Rect(x0, y0, x0 + label_width, y0 + label_height)
+
+
+def _resize_rect_from_corner(
+    start_rect: pymupdf.Rect,
+    handle: str,
+    pointer_x: float,
+    pointer_y: float,
+    page_rect: pymupdf.Rect,
+    minimum_side: float = MIN_ATTACHMENT_SIDE_POINTS,
+) -> pymupdf.Rect:
+    """Redimensiona proporcionalmente a partir de um dos quatro cantos."""
+
+    source = pymupdf.Rect(start_rect)
+    source.normalize()
+    bounds = pymupdf.Rect(page_rect)
+    bounds.normalize()
+    if source.is_empty or source.width <= 0 or source.height <= 0:
+        return source
+
+    handle_map = {
+        "nw": (source.x1, source.y1, -1.0, -1.0),
+        "ne": (source.x0, source.y1, 1.0, -1.0),
+        "se": (source.x0, source.y0, 1.0, 1.0),
+        "sw": (source.x1, source.y0, -1.0, 1.0),
+    }
+    if handle not in handle_map:
+        return source
+
+    fixed_x, fixed_y, direction_x, direction_y = handle_map[handle]
+    requested_width = max(0.0, (pointer_x - fixed_x) * direction_x)
+    requested_height = max(0.0, (pointer_y - fixed_y) * direction_y)
+    scale_x = requested_width / source.width
+    scale_y = requested_height / source.height
+    requested_scale = max(scale_x, scale_y)
+
+    minimum_scale = max(
+        minimum_side / source.width,
+        minimum_side / source.height,
+    )
+    available_width = (
+        bounds.x1 - fixed_x if direction_x > 0 else fixed_x - bounds.x0
+    )
+    available_height = (
+        bounds.y1 - fixed_y if direction_y > 0 else fixed_y - bounds.y0
+    )
+    maximum_scale = min(
+        max(0.0, available_width) / source.width,
+        max(0.0, available_height) / source.height,
+    )
+    if maximum_scale <= 0:
+        return source
+
+    if maximum_scale < minimum_scale:
+        scale = maximum_scale
+    else:
+        scale = min(max(requested_scale, minimum_scale), maximum_scale)
+
+    new_width = source.width * scale
+    new_height = source.height * scale
+    if direction_x > 0:
+        x0, x1 = fixed_x, fixed_x + new_width
+    else:
+        x0, x1 = fixed_x - new_width, fixed_x
+    if direction_y > 0:
+        y0, y1 = fixed_y, fixed_y + new_height
+    else:
+        y0, y1 = fixed_y - new_height, fixed_y
+
+    result = pymupdf.Rect(x0, y0, x1, y1)
+    result.normalize()
+    return result
 
 
 def _pdf_number_list(value: str) -> list[float]:
@@ -704,7 +966,7 @@ def _collect_attachment_regions(page: pymupdf.Page) -> list[AttachmentRegion]:
     """Recolhe ícones e etiquetas associadas para deteção do clique."""
 
     regions: list[AttachmentRegion] = []
-    label_rects: dict[str, pymupdf.Rect] = {}
+    label_data: dict[str, tuple[int, pymupdf.Rect]] = {}
 
     all_annotations = page.annots()
     if all_annotations is not None:
@@ -715,7 +977,10 @@ def _collect_attachment_regions(page: pymupdf.Page) -> list[AttachmentRegion]:
                     LABEL_SUBJECT_PREFIX,
                 )
                 if token:
-                    label_rects[token] = pymupdf.Rect(annotation.rect)
+                    label_data[token] = (
+                        annotation.xref,
+                        pymupdf.Rect(annotation.rect),
+                    )
             except Exception:
                 continue
 
@@ -732,8 +997,11 @@ def _collect_attachment_regions(page: pymupdf.Page) -> list[AttachmentRegion]:
                 ATTACHMENT_SUBJECT_PREFIX,
             )
             hit_rect = pymupdf.Rect(icon_rect)
-            if token and token in label_rects:
-                hit_rect = _union_rect(hit_rect, label_rects[token])
+            label_xref: Optional[int] = None
+            label_rect: Optional[pymupdf.Rect] = None
+            if token and token in label_data:
+                label_xref, label_rect = label_data[token]
+                hit_rect = _union_rect(hit_rect, label_rect)
             regions.append(
                 AttachmentRegion(
                     annotation_xref=annotation.xref,
@@ -741,6 +1009,10 @@ def _collect_attachment_regions(page: pymupdf.Page) -> list[AttachmentRegion]:
                     hit_rect=_rect_tuple(hit_rect),
                     filename=filename,
                     description=description,
+                    label_annotation_xref=label_xref,
+                    label_rect=(
+                        _rect_tuple(label_rect) if label_rect is not None else None
+                    ),
                 )
             )
         except Exception:
@@ -1377,13 +1649,20 @@ class PdfAttachmentEditor(tk.Tk):
         self.derotation_matrix = pymupdf.Matrix(1, 0, 0, 1, 0, 0)
         self.attachment_regions: list[AttachmentRegion] = []
         self.undo_stack: list[AddedAttachment] = []
+        self.selected_attachment_xref: Optional[int] = None
+        self.selected_page_number: Optional[int] = None
+        self._selection_handle_boxes: dict[
+            str, tuple[float, float, float, float]
+        ] = {}
+        self._drag_state: Optional[AttachmentDragState] = None
 
         self.page_text = tk.StringVar(value="Sem PDF aberto")
         self.zoom_text = tk.StringVar(value="125%")
         self.status_text = tk.StringVar(
             value=(
                 "Abra um PDF. Duplo clique num ícone, snapshot ou descrição para "
-                "abrir o anexo; noutro ponto, para adicionar um PDF."
+                "abrir o anexo; noutro ponto, para adicionar. Um clique seleciona "
+                "para mover ou redimensionar."
             )
         )
         self.icon_name = tk.StringVar(value="Paperclip")
@@ -1519,7 +1798,9 @@ class PdfAttachmentEditor(tk.Tk):
             text=(
                 "Selecione um ícone ou escolha Sem ícone (snapshot). "
                 "Duplo clique no ícone, imagem ou texto: abrir. "
-                "Duplo clique noutro ponto: incorporar um novo PDF."
+                "Duplo clique noutro ponto: incorporar um novo PDF. "
+                "Clique para selecionar; arraste para mover; arraste um canto "
+                "para redimensionar proporcionalmente."
             ),
             wraplength=900,
             justify=tk.LEFT,
@@ -1545,6 +1826,9 @@ class PdfAttachmentEditor(tk.Tk):
             yscrollcommand=vertical_scroll.set,
             xscrollcommand=horizontal_scroll.set,
         )
+        self.canvas.bind("<ButtonPress-1>", self._on_left_press)
+        self.canvas.bind("<B1-Motion>", self._on_left_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_left_release)
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
         self.canvas.bind("<Motion>", self._on_mouse_move)
         self.canvas.bind("<Leave>", self._on_mouse_leave)
@@ -1608,10 +1892,359 @@ class PdfAttachmentEditor(tk.Tk):
         self.bind("<Control-plus>", lambda _event: self.zoom_in())
         self.bind("<Control-equal>", lambda _event: self.zoom_in())
         self.bind("<Control-minus>", lambda _event: self.zoom_out())
+        self.bind("<Escape>", lambda _event: self._clear_selection())
 
     def _set_status(self, text: str) -> None:
         self.status_text.set(text)
         self.update_idletasks()
+
+    def _clear_selection(self, redraw: bool = True) -> None:
+        """Remove a seleção interativa sem alterar o PDF."""
+
+        self.selected_attachment_xref = None
+        self.selected_page_number = None
+        self._drag_state = None
+        self._selection_handle_boxes.clear()
+        if redraw and hasattr(self, "canvas"):
+            self.canvas.delete("attachment_selection")
+
+    def _selected_region(self) -> Optional[AttachmentRegion]:
+        if (
+            self.selected_attachment_xref is None
+            or self.selected_page_number != self.page_number
+        ):
+            return None
+        for region in self.attachment_regions:
+            if region.annotation_xref == self.selected_attachment_xref:
+                return region
+        return None
+
+    def _region_display_geometry(
+        self,
+        region: AttachmentRegion,
+    ) -> tuple[pymupdf.Rect, Optional[pymupdf.Rect]]:
+        if self.doc is None:
+            raise ValueError("Não existe um PDF aberto.")
+        page = self.doc.load_page(self.page_number)
+        icon_rect = _display_rect_from_pdf_rect(
+            page,
+            pymupdf.Rect(region.icon_rect),
+        )
+        label_rect = (
+            _display_rect_from_pdf_rect(page, pymupdf.Rect(region.label_rect))
+            if region.label_rect is not None
+            else None
+        )
+        return icon_rect, label_rect
+
+    def _select_region(self, region: AttachmentRegion) -> None:
+        self.selected_page_number = self.page_number
+        self.selected_attachment_xref = region.annotation_xref
+        self._drag_state = None
+        self._draw_selection_overlay()
+
+    def _canvas_rect(
+        self,
+        display_rect: pymupdf.Rect,
+    ) -> tuple[float, float, float, float]:
+        rect = pymupdf.Rect(display_rect)
+        rect.normalize()
+        return (
+            rect.x0 * self.zoom,
+            rect.y0 * self.zoom,
+            rect.x1 * self.zoom,
+            rect.y1 * self.zoom,
+        )
+
+    def _draw_selection_overlay(
+        self,
+        icon_display_rect: Optional[pymupdf.Rect] = None,
+        label_display_rect: Optional[pymupdf.Rect] = None,
+    ) -> None:
+        """Desenha o contorno e os quatro controlos de resize no Canvas."""
+
+        self.canvas.delete("attachment_selection")
+        self._selection_handle_boxes.clear()
+
+        if icon_display_rect is None:
+            region = self._selected_region()
+            if region is None:
+                return
+            try:
+                icon_display_rect, label_display_rect = self._region_display_geometry(
+                    region
+                )
+            except Exception:
+                return
+
+        icon = pymupdf.Rect(icon_display_rect)
+        icon.normalize()
+        icon_canvas = self._canvas_rect(icon)
+
+        if label_display_rect is not None:
+            label = pymupdf.Rect(label_display_rect)
+            label.normalize()
+            group = _union_rect(icon, label)
+            self.canvas.create_rectangle(
+                *self._canvas_rect(group),
+                outline=SELECTION_GROUP_COLOR,
+                width=1,
+                dash=(5, 3),
+                tags=("attachment_selection",),
+            )
+            self.canvas.create_rectangle(
+                *self._canvas_rect(label),
+                outline=SELECTION_GROUP_COLOR,
+                width=1,
+                dash=(3, 2),
+                tags=("attachment_selection",),
+            )
+
+        self.canvas.create_rectangle(
+            *icon_canvas,
+            outline=SELECTION_OUTLINE_COLOR,
+            width=SELECTION_LINE_WIDTH_PX,
+            tags=("attachment_selection",),
+        )
+
+        x0, y0, x1, y1 = icon_canvas
+        handle_centres = {
+            "nw": (x0, y0),
+            "ne": (x1, y0),
+            "se": (x1, y1),
+            "sw": (x0, y1),
+        }
+        half_size = SELECTION_HANDLE_SIZE_PX / 2
+        for handle, (centre_x, centre_y) in handle_centres.items():
+            box = (
+                centre_x - half_size,
+                centre_y - half_size,
+                centre_x + half_size,
+                centre_y + half_size,
+            )
+            self._selection_handle_boxes[handle] = box
+            self.canvas.create_rectangle(
+                *box,
+                fill=SELECTION_HANDLE_FILL,
+                outline=SELECTION_HANDLE_OUTLINE,
+                width=2,
+                tags=("attachment_selection",),
+            )
+
+        self.canvas.tag_raise("attachment_selection")
+
+    def _resize_handle_at_canvas_position(
+        self,
+        canvas_x: float,
+        canvas_y: float,
+    ) -> Optional[str]:
+        for handle, box in self._selection_handle_boxes.items():
+            x0, y0, x1, y1 = box
+            if x0 - 2 <= canvas_x <= x1 + 2 and y0 - 2 <= canvas_y <= y1 + 2:
+                return handle
+        return None
+
+    def _on_left_press(self, event: tk.Event) -> None:
+        if self.doc is None:
+            return
+
+        canvas_x, canvas_y = self._canvas_position(event)
+        if not (
+            0 <= canvas_x < self.rendered_width
+            and 0 <= canvas_y < self.rendered_height
+        ):
+            self._clear_selection()
+            return
+
+        selected_region = self._selected_region()
+        resize_handle = self._resize_handle_at_canvas_position(canvas_x, canvas_y)
+        if resize_handle is not None and selected_region is not None:
+            region = selected_region
+            mode = "resize"
+        else:
+            region = self._region_at_canvas_position(canvas_x, canvas_y)
+            if region is None:
+                self._clear_selection()
+                return
+            self._select_region(region)
+            mode = "move"
+            resize_handle = None
+
+        try:
+            icon_rect, label_rect = self._region_display_geometry(region)
+        except Exception:
+            self._clear_selection()
+            return
+
+        self._drag_state = AttachmentDragState(
+            mode=mode,
+            resize_handle=resize_handle,
+            page_number=self.page_number,
+            annotation_xref=region.annotation_xref,
+            label_annotation_xref=region.label_annotation_xref,
+            start_display_x=canvas_x / self.zoom,
+            start_display_y=canvas_y / self.zoom,
+            start_canvas_x=canvas_x,
+            start_canvas_y=canvas_y,
+            start_icon_rect=_rect_tuple(icon_rect),
+            start_label_rect=(
+                _rect_tuple(label_rect) if label_rect is not None else None
+            ),
+            preview_icon_rect=_rect_tuple(icon_rect),
+            preview_label_rect=(
+                _rect_tuple(label_rect) if label_rect is not None else None
+            ),
+        )
+        try:
+            self.canvas.configure(cursor="sizing" if mode == "resize" else "fleur")
+        except tk.TclError:
+            pass
+
+    def _on_left_drag(self, event: tk.Event) -> None:
+        state = self._drag_state
+        if self.doc is None or state is None or state.page_number != self.page_number:
+            return
+
+        canvas_x, canvas_y = self._canvas_position(event)
+        distance = max(
+            abs(canvas_x - state.start_canvas_x),
+            abs(canvas_y - state.start_canvas_y),
+        )
+        if not state.moved and distance < DRAG_START_THRESHOLD_PX:
+            return
+        state.moved = True
+
+        page = self.doc.load_page(self.page_number)
+        page_rect = pymupdf.Rect(page.rect)
+        start_icon = pymupdf.Rect(state.start_icon_rect)
+        start_label = (
+            pymupdf.Rect(state.start_label_rect)
+            if state.start_label_rect is not None
+            else None
+        )
+        display_x = canvas_x / self.zoom
+        display_y = canvas_y / self.zoom
+
+        if state.mode == "move":
+            requested_dx = display_x - state.start_display_x
+            requested_dy = display_y - state.start_display_y
+            safe_dx, safe_dy = _clamp_group_translation(
+                page_rect,
+                start_icon,
+                start_label,
+                requested_dx,
+                requested_dy,
+            )
+            icon_rect = _shift_rect(start_icon, safe_dx, safe_dy)
+            label_rect = (
+                _shift_rect(start_label, safe_dx, safe_dy)
+                if start_label is not None
+                else None
+            )
+        else:
+            icon_rect = _resize_rect_from_corner(
+                start_icon,
+                state.resize_handle or "se",
+                display_x,
+                display_y,
+                page_rect,
+            )
+            label_rect = None
+            if start_label is not None:
+                label_rect = _position_label_near_icon(
+                    page_rect,
+                    icon_rect,
+                    start_label,
+                    _label_side(start_icon, start_label),
+                )
+
+        state.preview_icon_rect = _rect_tuple(icon_rect)
+        state.preview_label_rect = (
+            _rect_tuple(label_rect) if label_rect is not None else None
+        )
+        self._draw_selection_overlay(icon_rect, label_rect)
+
+        action = "Mover" if state.mode == "move" else "Redimensionar"
+        self._set_status(
+            f"{action}: {icon_rect.width:.0f} x {icon_rect.height:.0f} pt. "
+            "Solte o botão do rato para aplicar."
+        )
+
+    def _on_left_release(self, _event: tk.Event) -> None:
+        state = self._drag_state
+        self._drag_state = None
+        try:
+            self.canvas.configure(cursor="")
+        except tk.TclError:
+            pass
+        if state is None:
+            return
+
+        if not state.moved:
+            self._draw_selection_overlay()
+            return
+
+        self._commit_attachment_geometry(state)
+
+    def _commit_attachment_geometry(self, state: AttachmentDragState) -> None:
+        """Aplica ao PDF a posição e o tamanho mostrados na pré-visualização."""
+
+        if self.doc is None or state.page_number != self.page_number:
+            return
+
+        try:
+            page = self.doc.load_page(self.page_number)
+            annotation = page.load_annot(state.annotation_xref)
+            if annotation is None or annotation.type[0] != FILE_ATTACHMENT_TYPE:
+                raise ValueError("A anotação selecionada deixou de existir.")
+
+            old_icon_display = pymupdf.Rect(state.start_icon_rect)
+            new_icon_display = pymupdf.Rect(state.preview_icon_rect)
+            new_icon_pdf = _pdf_rect_from_display_rect(page, new_icon_display)
+
+            size_changed = (
+                abs(new_icon_display.width - old_icon_display.width) > 0.01
+                or abs(new_icon_display.height - old_icon_display.height) > 0.01
+            )
+            if size_changed:
+                _scale_file_attachment_appearance(
+                    self.doc,
+                    page,
+                    annotation,
+                    new_icon_pdf,
+                )
+            else:
+                annotation.set_rect(new_icon_pdf)
+
+            page = self.doc.reload_page(page)
+
+            if (
+                state.label_annotation_xref is not None
+                and state.preview_label_rect is not None
+            ):
+                label = page.load_annot(state.label_annotation_xref)
+                if label is not None:
+                    label_display = pymupdf.Rect(state.preview_label_rect)
+                    label_pdf = _pdf_rect_from_display_rect(page, label_display)
+                    label.set_rect(label_pdf)
+                    page = self.doc.reload_page(page)
+
+            self.selected_page_number = self.page_number
+            self.selected_attachment_xref = state.annotation_xref
+            self.dirty = True
+            self._render_current_page(preserve_view=True)
+            action = "redimensionado" if size_changed else "movido"
+            self._set_status(
+                f"Anexo {action}. Arraste novamente para ajustar ou faça duplo "
+                "clique para abrir."
+            )
+        except Exception as exc:
+            self._render_current_page(preserve_view=True)
+            messagebox.showerror(
+                "Não foi possível editar o anexo",
+                f"A posição ou o tamanho não pôde ser aplicado.\n\n{exc}",
+                parent=self,
+            )
 
     def _update_title(self) -> None:
         filename = self.source_path.name if self.source_path else "sem ficheiro"
@@ -1701,6 +2334,7 @@ class PdfAttachmentEditor(tk.Tk):
             self.dirty = False
             self.undo_stack.clear()
             self.attachment_regions.clear()
+            self._clear_selection(redraw=False)
 
             try:
                 if self.doc.get_sigflags() > 0:
@@ -1715,7 +2349,8 @@ class PdfAttachmentEditor(tk.Tk):
             self.after_idle(self.fit_width)
             self._set_status(
                 "PDF aberto. Duplo clique num ícone, snapshot ou descrição para "
-                "abrir o anexo; noutro ponto, para adicionar um PDF."
+                "abrir; noutro ponto, para adicionar. Clique num anexo para o "
+                "selecionar, mover ou redimensionar."
             )
         except Exception as exc:
             if new_doc is not None:
@@ -1731,17 +2366,20 @@ class PdfAttachmentEditor(tk.Tk):
         finally:
             self._update_controls()
 
-    def _render_current_page(self) -> None:
+    def _render_current_page(self, preserve_view: bool = False) -> None:
         if self.doc is None:
             self.canvas.delete("all")
             self.page_text.set("Sem PDF aberto")
             self.rendered_width = 0
             self.rendered_height = 0
             self.attachment_regions.clear()
+            self._clear_selection(redraw=False)
             self._update_controls()
             return
 
         try:
+            previous_x = self.canvas.xview()[0] if preserve_view else 0.0
+            previous_y = self.canvas.yview()[0] if preserve_view else 0.0
             page = self.doc.load_page(self.page_number)
             matrix = pymupdf.Matrix(self.zoom, self.zoom)
             pixmap = page.get_pixmap(matrix=matrix, alpha=False, annots=True)
@@ -1759,8 +2397,17 @@ class PdfAttachmentEditor(tk.Tk):
             self.canvas.configure(
                 scrollregion=(0, 0, self.rendered_width, self.rendered_height)
             )
-            self.canvas.xview_moveto(0)
-            self.canvas.yview_moveto(0)
+            if preserve_view:
+                self.canvas.xview_moveto(previous_x)
+                self.canvas.yview_moveto(previous_y)
+            else:
+                self.canvas.xview_moveto(0)
+                self.canvas.yview_moveto(0)
+
+            if self._selected_region() is None:
+                if self.selected_page_number == self.page_number:
+                    self._clear_selection(redraw=False)
+            self._draw_selection_overlay()
 
             self.page_text.set(f"Página {self.page_number + 1} de {len(self.doc)}")
             self.zoom_text.set(f"{round(self.zoom * 100)}%")
@@ -1807,6 +2454,7 @@ class PdfAttachmentEditor(tk.Tk):
 
         existing_region = self._region_at_canvas_position(canvas_x, canvas_y)
         if existing_region is not None:
+            self._select_region(existing_region)
             self._open_existing_attachment(existing_region)
             return
 
@@ -1969,8 +2617,10 @@ class PdfAttachmentEditor(tk.Tk):
                 )
             )
             self.dirty = True
+            self.selected_page_number = self.page_number
+            self.selected_attachment_xref = attachment_xref
 
-            self._render_current_page()
+            self._render_current_page(preserve_view=True)
             visible_text = (
                 " com a descrição visível" if layout.label_rect is not None else ""
             )
@@ -1980,7 +2630,8 @@ class PdfAttachmentEditor(tk.Tk):
                 representation = f"ícone {selected_icon} de {selected_size} pt"
             self._set_status(
                 f"Anexo incorporado com {representation}{visible_text}: "
-                f"{attachment_path.name}."
+                f"{attachment_path.name}. Está selecionado: arraste para mover "
+                "ou use os quadrados nos cantos para redimensionar."
             )
         except Exception as exc:
             # Evita deixar elementos incompletos quando uma das etapas falha.
@@ -2009,20 +2660,50 @@ class PdfAttachmentEditor(tk.Tk):
     def _on_mouse_move(self, event: tk.Event) -> None:
         if self.doc is None:
             return
+        if self._drag_state is not None:
+            return
+
         canvas_x, canvas_y = self._canvas_position(event)
+        resize_handle = self._resize_handle_at_canvas_position(canvas_x, canvas_y)
+        if resize_handle is not None and self._selected_region() is not None:
+            try:
+                self.canvas.configure(cursor="sizing")
+            except tk.TclError:
+                pass
+            self._set_status(
+                "Arraste este quadrado para redimensionar proporcionalmente o "
+                "ícone ou snapshot."
+            )
+            return
+
         region = self._region_at_canvas_position(canvas_x, canvas_y)
         if region is None:
             self.canvas.configure(cursor="")
             return
 
-        self.canvas.configure(cursor="hand2")
-        self._set_status(
-            f"Duplo clique no ícone, snapshot ou descrição para abrir: "
-            f"{_attachment_display_text(region.description, region.filename)}"
-        )
+        if (
+            self.selected_attachment_xref == region.annotation_xref
+            and self.selected_page_number == self.page_number
+        ):
+            try:
+                self.canvas.configure(cursor="fleur")
+            except tk.TclError:
+                self.canvas.configure(cursor="hand2")
+            self._set_status(
+                "Arraste para mover; use os quadrados nos cantos para "
+                "redimensionar; faça duplo clique para abrir: "
+                f"{_attachment_display_text(region.description, region.filename)}"
+            )
+        else:
+            self.canvas.configure(cursor="hand2")
+            self._set_status(
+                "Clique para selecionar ou faça duplo clique para abrir: "
+                f"{_attachment_display_text(region.description, region.filename)}"
+            )
 
     def _on_mouse_leave(self, _event: tk.Event) -> None:
-        self.canvas.configure(cursor="")
+        if self._drag_state is None:
+            self.canvas.configure(cursor="")
 
     def undo_last_attachment(self) -> None:
         if self.doc is None or not self.undo_stack:
@@ -2043,9 +2724,15 @@ class PdfAttachmentEditor(tk.Tk):
             self.doc.reload_page(page)
             self.dirty = True
 
+            if (
+                self.selected_page_number == added.page_number
+                and self.selected_attachment_xref == added.annotation_xref
+            ):
+                self._clear_selection(redraw=False)
+
             if self.page_number != added.page_number:
                 self.page_number = added.page_number
-            self._render_current_page()
+            self._render_current_page(preserve_view=True)
             self._set_status(f"Foi removido o último anexo: {added.filename}.")
         except Exception as exc:
             messagebox.showerror(
@@ -2127,12 +2814,14 @@ class PdfAttachmentEditor(tk.Tk):
     def previous_page(self) -> None:
         if self.doc is None or self.page_number <= 0:
             return
+        self._clear_selection(redraw=False)
         self.page_number -= 1
         self._render_current_page()
 
     def next_page(self) -> None:
         if self.doc is None or self.page_number >= len(self.doc) - 1:
             return
+        self._clear_selection(redraw=False)
         self.page_number += 1
         self._render_current_page()
 
