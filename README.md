@@ -1,6 +1,60 @@
-# Editor e visualizador de anexos PDF - versão 2.6
+# Editor e visualizador de anexos PDF - versão 2.7
 
 Aplicação local e offline para incorporar PDFs dentro de outro PDF e visualizar os ficheiros incorporados sem depender do Adobe Acrobat Reader ou de outro leitor externo.
+
+## Novidades da versão 2.7
+
+### Preferências guardadas entre sessões
+
+A aplicação cria automaticamente um ficheiro `EditorAnexosPDF.ini` no perfil do utilizador. As preferências são atualizadas após uma breve pausa e voltam a ser gravadas quando a janela é fechada normalmente.
+
+São guardados:
+
+- o conteúdo do campo **Descrição / texto visível**, incluindo um campo vazio;
+- o estado da opção **Mostrar junto ao ícone ou snapshot**;
+- a **Representação** selecionada;
+- o último **Tamanho do ícone**;
+- a última **Largura do snapshot**;
+- a posição e as dimensões normais da janela principal;
+- o estado normal, maximizado ou em ecrã inteiro da janela principal;
+- a posição, as dimensões e o estado da janela do visualizador de PDFs incorporados.
+
+O tamanho do ícone e a largura do snapshot são memorizados separadamente. Por exemplo, é possível usar um ícone de `56 pt`, mudar para um snapshot de `512 px`, fechar a aplicação e recuperar ambos os valores ao alternar novamente entre as representações.
+
+### Localização do ficheiro `EditorAnexosPDF.ini`
+
+No Windows, o ficheiro é normalmente criado em:
+
+```text
+%APPDATA%\EditorAnexosPDF\EditorAnexosPDF.ini
+```
+
+Noutras plataformas:
+
+```text
+Linux:  ~/.config/EditorAnexosPDF/EditorAnexosPDF.ini
+macOS:  ~/Library/Application Support/EditorAnexosPDF/EditorAnexosPDF.ini
+```
+
+O ficheiro não é guardado junto ao executável. Esta localização permite conservar as preferências quando o `.exe` está numa pasta protegida, quando a aplicação é atualizada e quando diferentes utilizadores usam o mesmo computador.
+
+O `EditorAnexosPDF.ini` contém apenas preferências da interface e geometria das janelas. Não guarda documentos PDF, anexos incorporados, palavras-passe nem alterações ainda não guardadas num documento.
+
+Para repor todas as predefinições:
+
+1. fechar a aplicação;
+2. eliminar o ficheiro `EditorAnexosPDF.ini`;
+3. voltar a abrir a aplicação.
+
+Um ficheiro INI ausente, danificado ou com valores inválidos não impede o arranque. A aplicação utiliza valores seguros e cria novamente uma configuração válida na gravação seguinte.
+
+### Estado das janelas e ecrã inteiro
+
+A aplicação conserva a geometria normal da janela mesmo quando a sessão termina com a janela maximizada ou em verdadeiro modo de ecrã inteiro.
+
+O atalho `F11` alterna o ecrã inteiro. Nesse modo, `Esc` regressa ao estado anterior. Fora do ecrã inteiro, `Esc` mantém o comportamento habitual da respetiva janela.
+
+As janelas dos PDFs incorporados usam uma configuração própria. Quando são abertas várias janelas desse tipo, fica guardada a geometria da janela utilizada mais recentemente.
 
 ## Novidades da versão 2.6
 
@@ -140,6 +194,10 @@ A etiqueta:
 - Mantém a função para anular o último anexo e a respetiva aparência.
 - Guarda o resultado num novo PDF, sem substituir o original.
 - Usa um ícone próprio na aplicação e no executável Windows.
+- Guarda automaticamente as opções de inserção num ficheiro INI por utilizador.
+- Conserva separadamente o tamanho escolhido para ícones e snapshots.
+- Restaura a posição, o tamanho e o estado das janelas entre sessões.
+- Permite alternar o ecrã inteiro com `F11`.
 
 ## Ficheiros do projeto
 
@@ -153,6 +211,8 @@ EXEMPLO\EXEMPLO_COM_ANEXOS.pdf
 ```
 
 O ficheiro `editor_visualizador_anexos_pdf.ico` deve permanecer na mesma pasta do script quando a aplicação é executada diretamente pelo Python.
+
+O ficheiro `EditorAnexosPDF.ini` não faz parte do pacote e não precisa de ser incluído no executável. É criado automaticamente no perfil de cada utilizador na primeira gravação de preferências.
 
 ## Instalação no Windows
 
@@ -280,7 +340,8 @@ Quando são usados os botões `+` ou `-`, o ajuste automático é desativado par
 - `Ctrl+Z`: remover o último anexo adicionado na sessão
 - `Page Up` e `Page Down`: mudar de página
 - `Ctrl++` e `Ctrl+-`: ampliar e reduzir
-- `Esc`: retirar a seleção do anexo atual
+- `F11`: entrar ou sair do modo de ecrã inteiro
+- `Esc`: sair do ecrã inteiro; fora desse modo, retirar a seleção do anexo atual
 
 ### Janela de um PDF incorporado
 
@@ -288,7 +349,36 @@ Quando são usados os botões `+` ou `-`, o ajuste automático é desativado par
 - `Page Up` e `Page Down`: mudar de página
 - `Ctrl++` e `Ctrl+-`: ampliar e reduzir e desativar o ajuste automático
 - `Ctrl+0`: voltar a ajustar à largura e reativar o ajuste automático
-- `Esc`: fechar a janela
+- `F11`: entrar ou sair do modo de ecrã inteiro
+- `Esc`: sair do ecrã inteiro; fora desse modo, fechar a janela
+
+## Estrutura aproximada do ficheiro INI
+
+O ficheiro é gerido automaticamente pela aplicação. Um exemplo típico é:
+
+```ini
+[application]
+version = 2.7
+
+[insertion]
+description = Fluxo
+show_description = yes
+representation = Paperclip
+icon_size = 36
+snapshot_width = 256
+
+[main_window]
+geometry = 1180x840+120+80
+state = normal
+fullscreen = no
+
+[embedded_viewer]
+geometry = 1040x780+160+110
+state = zoomed
+fullscreen = no
+```
+
+Não é necessário editar este ficheiro manualmente.
 
 ## Criar um executável Windows com o ícone
 
@@ -325,6 +415,8 @@ py -m PyInstaller --noconfirm --clean --onefile --noconsole --name EditorAnexosP
 - `--add-data "editor_visualizador_anexos_pdf.ico:."` inclui o ficheiro ICO dentro do pacote para que a aplicação o possa aplicar às janelas durante a execução.
 
 As duas opções são necessárias. Usar apenas `--icon` altera o aspeto do executável no Explorador do Windows, mas não garante que o ficheiro ICO esteja disponível para o código da aplicação quando esta é executada no modo `--onefile`.
+
+Não acrescente o `EditorAnexosPDF.ini` ao comando do PyInstaller. Esse ficheiro deve continuar fora do executável e é criado automaticamente no perfil de cada utilizador.
 
 O executável será criado em:
 

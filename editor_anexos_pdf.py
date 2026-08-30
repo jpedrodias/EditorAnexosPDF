@@ -12,6 +12,8 @@ Funcionamento principal:
 - permite apresentar uma descrição opcional numa etiqueta visível e clicável;
 - permite selecionar, arrastar e redimensionar proporcionalmente o ícone ou
   snapshot, movendo em conjunto a eventual descrição visível;
+- guarda num ficheiro INI as opções de inserção e o estado das janelas para
+  as restaurar na sessão seguinte;
 - permite guardar uma nova cópia do PDF principal e extrair uma cópia dos
   PDFs incorporados.
 
@@ -22,6 +24,8 @@ Dependências:
 from __future__ import annotations
 
 import base64
+import configparser
+import os
 import re
 import sys
 import uuid
@@ -49,8 +53,13 @@ except ImportError as exc:  # pragma: no cover - apenas para arranque sem depend
 
 
 APP_NAME = "Editor e visualizador de anexos PDF"
-APP_VERSION = "2.6"
+APP_VERSION = "2.7"
 ICON_FILENAME = "editor_visualizador_anexos_pdf.ico"
+SETTINGS_DIRECTORY_NAME = "EditorAnexosPDF"
+SETTINGS_FILENAME = "EditorAnexosPDF.ini"
+SETTINGS_SAVE_DELAY_MS = 450
+DEFAULT_MAIN_GEOMETRY = "1180x840"
+DEFAULT_EMBEDDED_GEOMETRY = "1040x780"
 SNAPSHOT_OPTION = "Sem ícone (snapshot)"
 SUPPORTED_ICONS = ("Paperclip", "PushPin", "Tag", "Graph")
 ICON_OPTIONS = SUPPORTED_ICONS + (SNAPSHOT_OPTION,)
@@ -93,6 +102,310 @@ SELECTION_HANDLE_SIZE_PX = 10
 SELECTION_LINE_WIDTH_PX = 2
 DRAG_START_THRESHOLD_PX = 3
 MIN_ATTACHMENT_SIDE_POINTS = 16.0
+
+
+def _default_settings_path() -> Path:
+    """Devolve uma localização gravável e estável para o ficheiro INI."""
+
+    if sys.platform.startswith("win"):
+        root = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
+        base_directory = (
+            Path(root)
+            if root
+            else Path.home() / "AppData" / "Roaming"
+        )
+    elif sys.platform == "darwin":
+        base_directory = Path.home() / "Library" / "Application Support"
+    else:
+        xdg_config_home = os.environ.get("XDG_CONFIG_HOME")
+        base_directory = (
+            Path(xdg_config_home)
+            if xdg_config_home
+            else Path.home() / ".config"
+        )
+    return base_directory / SETTINGS_DIRECTORY_NAME / SETTINGS_FILENAME
+
+
+class SettingsManager:
+    """Lê e grava as preferências da aplicação num ficheiro INI UTF-8."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = Path(path) if path is not None else _default_settings_path()
+        self.config = configparser.ConfigParser(interpolation=None)
+        self.last_error: Optional[str] = None
+        self.load()
+
+    def load(self) -> None:
+        self.config.clear()
+        self.last_error = None
+        if not self.path.is_file():
+            return
+        try:
+            with self.path.open("r", encoding="utf-8") as settings_file:
+                self.config.read_file(settings_file)
+        except (OSError, configparser.Error, UnicodeError) as exc:
+            # Um INI corrompido nunca deve impedir o arranque. A próxima
+            # gravação substitui-o por uma configuração válida.
+            self.config.clear()
+            self.last_error = str(exc)
+
+    def get_text(self, section: str, option: str, default: str) -> str:
+        try:
+            return self.config.get(section, option, fallback=default)
+        except (configparser.Error, ValueError):
+            return default
+
+    def get_bool(self, section: str, option: str, default: bool) -> bool:
+        try:
+            return self.config.getboolean(section, option, fallback=default)
+        except (configparser.Error, ValueError):
+            return default
+
+    def get_choice(
+        self,
+        section: str,
+        option: str,
+        default: str,
+        choices: tuple[str, ...],
+    ) -> str:
+        value = self.get_text(section, option, default).strip()
+        return value if value in choices else default
+
+    def get_int_choice(
+        self,
+        section: str,
+        option: str,
+        default: int,
+        choices: tuple[int, ...],
+    ) -> int:
+        try:
+            value = self.config.getint(section, option, fallback=default)
+        except (configparser.Error, ValueError):
+            return default
+        return value if value in choices else default
+
+    def set_value(self, section: str, option: str, value: object) -> None:
+        if not self.config.has_section(section):
+            self.config.add_section(section)
+        if isinstance(value, bool):
+            serialized = "yes" if value else "no"
+        else:
+            serialized = str(value)
+        self.config.set(section, option, serialized)
+
+    def save(self) -> bool:
+        """Grava atomicamente o INI para reduzir o risco de corrupção."""
+
+        temporary_path = self.path.with_name(
+            f".{self.path.name}.{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.set_value("application", "version", APP_VERSION)
+            with temporary_path.open("w", encoding="utf-8", newline="\n") as file:
+                self.config.write(file)
+            os.replace(temporary_path, self.path)
+            self.last_error = None
+            return True
+        except OSError as exc:
+            self.last_error = str(exc)
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+
+_WINDOW_GEOMETRY_PATTERN = re.compile(
+    r"^(?P<width>\d+)x(?P<height>\d+)(?:(?P<x>[+-]\d+)(?P<y>[+-]\d+))?$"
+)
+
+
+def _validated_geometry(value: str, default: str) -> str:
+    """Valida uma geometria Tk e rejeita dimensões manifestamente inválidas."""
+
+    match = _WINDOW_GEOMETRY_PATTERN.fullmatch(value.strip())
+    if match is None:
+        return default
+    width = int(match.group("width"))
+    height = int(match.group("height"))
+    if width < 400 or height < 300 or width > 10000 or height > 10000:
+        return default
+    return value.strip()
+
+
+def _tk_boolean(value: object) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _window_is_fullscreen(window: tk.Misc) -> bool:
+    try:
+        return _tk_boolean(window.attributes("-fullscreen"))
+    except (tk.TclError, AttributeError):
+        return False
+
+
+def _normal_window_state(window: tk.Misc) -> str:
+    try:
+        state = str(window.state())
+    except (tk.TclError, AttributeError):
+        state = "normal"
+    if state == "zoomed":
+        return "zoomed"
+    try:
+        if _tk_boolean(window.attributes("-zoomed")):
+            return "zoomed"
+    except (tk.TclError, AttributeError):
+        pass
+    return "normal"
+
+
+def _maximize_window(window: tk.Misc) -> None:
+    """Maximiza usando a variante suportada pelo gestor de janelas."""
+
+    try:
+        window.state("zoomed")
+        return
+    except (tk.TclError, AttributeError):
+        pass
+    try:
+        window.attributes("-zoomed", True)
+    except (tk.TclError, AttributeError):
+        pass
+
+
+def _restore_window_geometry(window: tk.Misc, geometry: str) -> None:
+    try:
+        window.geometry(geometry)
+    except (tk.TclError, AttributeError):
+        pass
+
+
+def _restore_window_placement(
+    window: tk.Misc,
+    settings: SettingsManager,
+    section: str,
+    default_geometry: str,
+) -> None:
+    """Restaura posição, tamanho, maximização e modo de ecrã inteiro."""
+
+    geometry = _validated_geometry(
+        settings.get_text(section, "geometry", default_geometry),
+        default_geometry,
+    )
+    state = settings.get_choice(
+        section,
+        "state",
+        "normal",
+        ("normal", "zoomed"),
+    )
+    fullscreen = settings.get_bool(section, "fullscreen", False)
+
+    window.geometry(geometry)
+    setattr(window, "_last_normal_geometry", geometry)
+    setattr(window, "_state_before_fullscreen", state)
+
+    def apply_state() -> None:
+        if not window.winfo_exists():
+            return
+        if fullscreen:
+            try:
+                window.attributes("-fullscreen", True)
+            except (tk.TclError, AttributeError):
+                pass
+        elif state == "zoomed":
+            _maximize_window(window)
+
+    window.after_idle(apply_state)
+
+
+def _capture_window_placement(
+    window: tk.Misc,
+    settings: SettingsManager,
+    section: str,
+    default_geometry: str,
+) -> None:
+    """Copia o estado atual da janela para o gestor de preferências."""
+
+    try:
+        window.update_idletasks()
+    except tk.TclError:
+        return
+
+    fullscreen = _window_is_fullscreen(window)
+    current_state = _normal_window_state(window)
+    if fullscreen:
+        current_state = getattr(window, "_state_before_fullscreen", current_state)
+
+    if not fullscreen and current_state == "normal":
+        try:
+            geometry = _validated_geometry(window.geometry(), default_geometry)
+            setattr(window, "_last_normal_geometry", geometry)
+        except tk.TclError:
+            geometry = getattr(window, "_last_normal_geometry", default_geometry)
+    else:
+        geometry = getattr(window, "_last_normal_geometry", default_geometry)
+        geometry = _validated_geometry(geometry, default_geometry)
+
+    settings.set_value(section, "geometry", geometry)
+    settings.set_value(section, "state", current_state)
+    settings.set_value(section, "fullscreen", fullscreen)
+
+
+def _track_normal_window_geometry(window: tk.Misc, event: tk.Event) -> None:
+    """Mantém a última geometria normal, mesmo quando a janela é maximizada."""
+
+    if event.widget is not window or _window_is_fullscreen(window):
+        return
+    if _normal_window_state(window) != "normal":
+        return
+    try:
+        geometry = window.geometry()
+    except tk.TclError:
+        return
+    default_geometry = getattr(window, "_last_normal_geometry", geometry)
+    setattr(
+        window,
+        "_last_normal_geometry",
+        _validated_geometry(geometry, default_geometry),
+    )
+
+
+def _toggle_window_fullscreen(window: tk.Misc) -> None:
+    """Alterna o verdadeiro ecrã inteiro, preservando o estado anterior."""
+
+    currently_fullscreen = _window_is_fullscreen(window)
+    if currently_fullscreen:
+        try:
+            window.attributes("-fullscreen", False)
+        except (tk.TclError, AttributeError):
+            return
+        previous_state = getattr(window, "_state_before_fullscreen", "normal")
+        if previous_state == "zoomed":
+            window.after_idle(lambda: _maximize_window(window))
+        else:
+            geometry = getattr(window, "_last_normal_geometry", None)
+            if geometry:
+                window.after_idle(
+                    lambda saved_geometry=geometry: _restore_window_geometry(
+                        window, saved_geometry
+                    )
+                )
+        return
+
+    state = _normal_window_state(window)
+    setattr(window, "_state_before_fullscreen", state)
+    if state == "normal":
+        try:
+            setattr(window, "_last_normal_geometry", window.geometry())
+        except tk.TclError:
+            pass
+    try:
+        window.attributes("-fullscreen", True)
+    except (tk.TclError, AttributeError):
+        pass
 
 
 def _resource_path(filename: str) -> Path:
@@ -1157,7 +1470,11 @@ def _save_attachment_copy(
         return False
 
 
-def _open_attachment_payload(parent: tk.Misc, payload: AttachmentPayload) -> None:
+def _open_attachment_payload(
+    parent: tk.Misc,
+    payload: AttachmentPayload,
+    settings: Optional[SettingsManager] = None,
+) -> None:
     """Abre um PDF incorporado no visualizador interno ou permite extraí-lo."""
 
     document = _open_pdf_document_from_bytes(parent, payload.data, payload.filename)
@@ -1171,12 +1488,18 @@ def _open_attachment_payload(parent: tk.Misc, payload: AttachmentPayload) -> Non
             _save_attachment_copy(parent, payload)
         return
 
+    if settings is None:
+        settings = getattr(parent, "settings", None)
+    if settings is None:
+        settings = SettingsManager()
+
     EmbeddedPdfViewer(
         master=parent,
         document=document,
         pdf_data=payload.data,
         filename=payload.filename,
         description=payload.description,
+        settings=settings,
     )
 
 
@@ -1190,8 +1513,10 @@ class EmbeddedPdfViewer(tk.Toplevel):
         pdf_data: bytes,
         filename: str,
         description: str,
+        settings: SettingsManager,
     ) -> None:
         super().__init__(master)
+        self.settings = settings
         self.doc = document
         self.pdf_data = bytes(pdf_data)
         self.filename = Path(filename).name or "anexo.pdf"
@@ -1208,6 +1533,7 @@ class EmbeddedPdfViewer(tk.Toplevel):
         self._initial_fit_after_id: Optional[str] = None
         self._fit_width_on_resize = True
         self._resize_fit_after_id: Optional[str] = None
+        self._settings_save_after_id: Optional[str] = None
         self._last_canvas_size: tuple[int, int] = (0, 0)
 
         self.page_text = tk.StringVar(value="")
@@ -1221,9 +1547,14 @@ class EmbeddedPdfViewer(tk.Toplevel):
 
         self.title(f"PDF incorporado - {self.filename}")
         _apply_window_icon(self)
-        self.geometry("1040x780")
         self.minsize(700, 520)
         self.resizable(True, True)
+        _restore_window_placement(
+            self,
+            self.settings,
+            "embedded_viewer",
+            DEFAULT_EMBEDDED_GEOMETRY,
+        )
 
         # Esta janela é um visualizador de documentos, não uma caixa de diálogo.
         # Não a marcar como transient preserva os controlos normais da janela no
@@ -1232,6 +1563,7 @@ class EmbeddedPdfViewer(tk.Toplevel):
         self._build_ui()
         self._bind_shortcuts()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Configure>", self._on_window_configure, add="+")
 
         # Um Toplevel ainda pode ter um Canvas com apenas 1-200 px durante
         # after_idle, sobretudo no Windows. O ajuste inicial só é feito depois
@@ -1333,7 +1665,66 @@ class EmbeddedPdfViewer(tk.Toplevel):
         self.bind("<Control-equal>", lambda _event: self.zoom_in())
         self.bind("<Control-minus>", lambda _event: self.zoom_out())
         self.bind("<Control-0>", lambda _event: self.fit_width())
-        self.bind("<Escape>", lambda _event: self._on_close())
+        self.bind("<F11>", self._toggle_fullscreen)
+        self.bind("<Escape>", self._on_escape)
+
+    def _on_window_configure(self, event: tk.Event) -> None:
+        _track_normal_window_geometry(self, event)
+        if event.widget is self:
+            self._schedule_settings_save()
+
+    def _schedule_settings_save(self) -> None:
+        if not self.winfo_exists():
+            return
+        if self._settings_save_after_id is not None:
+            try:
+                self.after_cancel(self._settings_save_after_id)
+            except tk.TclError:
+                pass
+        self._settings_save_after_id = self.after(
+            SETTINGS_SAVE_DELAY_MS,
+            self._save_settings_now,
+        )
+
+    def _save_settings_now(self, show_warning: bool = False) -> None:
+        if self._settings_save_after_id is not None:
+            try:
+                self.after_cancel(self._settings_save_after_id)
+            except tk.TclError:
+                pass
+            self._settings_save_after_id = None
+        _capture_window_placement(
+            self,
+            self.settings,
+            "embedded_viewer",
+            DEFAULT_EMBEDDED_GEOMETRY,
+        )
+        if not self.settings.save() and self.settings.last_error:
+            if show_warning:
+                messagebox.showwarning(
+                    "Preferências não guardadas",
+                    "Não foi possível guardar o tamanho e o estado da janela em:"
+                    f"\n\n{self.settings.path}\n\n{self.settings.last_error}",
+                    parent=self,
+                )
+            else:
+                print(
+                    f"Não foi possível guardar as preferências: "
+                    f"{self.settings.last_error}",
+                    file=sys.stderr,
+                )
+
+    def _toggle_fullscreen(self, _event: Optional[tk.Event] = None) -> str:
+        _toggle_window_fullscreen(self)
+        self._schedule_settings_save()
+        return "break"
+
+    def _on_escape(self, _event: Optional[tk.Event] = None) -> str:
+        if _window_is_fullscreen(self):
+            self._toggle_fullscreen()
+        else:
+            self._on_close()
+        return "break"
 
     def _on_initial_map(self, event: tk.Event) -> None:
         """Agenda o primeiro ajuste quando a janela passa a estar visível."""
@@ -1525,7 +1916,7 @@ class EmbeddedPdfViewer(tk.Toplevel):
             page = self.doc.load_page(self.page_number)
             payload = _extract_attachment(page, region.annotation_xref)
             self.status_text.set(f"A abrir o PDF incorporado: {payload.filename}")
-            _open_attachment_payload(self, payload)
+            _open_attachment_payload(self, payload, self.settings)
         except Exception as exc:
             messagebox.showerror(
                 "Erro ao abrir o anexo",
@@ -1623,6 +2014,7 @@ class EmbeddedPdfViewer(tk.Toplevel):
                 pass
             self._initial_fit_after_id = None
         self._cancel_resize_fit()
+        self._save_settings_now(show_warning=True)
         try:
             self.doc.close()
         finally:
@@ -1630,12 +2022,19 @@ class EmbeddedPdfViewer(tk.Toplevel):
 
 
 class PdfAttachmentEditor(tk.Tk):
-    def __init__(self) -> None:
+    def __init__(self, settings: Optional[SettingsManager] = None) -> None:
         super().__init__()
+        self.settings = settings if settings is not None else SettingsManager()
+        self._settings_save_after_id: Optional[str] = None
         self.title(f"{APP_NAME} v{APP_VERSION}")
         _apply_window_icon(self)
-        self.geometry("1180x840")
         self.minsize(780, 580)
+        _restore_window_placement(
+            self,
+            self.settings,
+            "main_window",
+            DEFAULT_MAIN_GEOMETRY,
+        )
 
         self.doc: Optional[pymupdf.Document] = None
         self.source_path: Optional[Path] = None
@@ -1665,19 +2064,53 @@ class PdfAttachmentEditor(tk.Tk):
                 "para mover ou redimensionar."
             )
         )
-        self.icon_name = tk.StringVar(value="Paperclip")
-        self.icon_size = tk.StringVar(value=str(DEFAULT_ICON_SIZE))
-        self.default_description = tk.StringVar(value="Fluxo")
-        self.show_description = tk.BooleanVar(value=True)
+        saved_representation = self.settings.get_choice(
+            "insertion",
+            "representation",
+            "Paperclip",
+            ICON_OPTIONS,
+        )
+        self._last_icon_size = self.settings.get_int_choice(
+            "insertion",
+            "icon_size",
+            DEFAULT_ICON_SIZE,
+            SUPPORTED_ICON_SIZES,
+        )
+        self._last_snapshot_size = self.settings.get_int_choice(
+            "insertion",
+            "snapshot_width",
+            DEFAULT_SNAPSHOT_SIZE,
+            SUPPORTED_SNAPSHOT_SIZES,
+        )
+        self._snapshot_mode = saved_representation == SNAPSHOT_OPTION
+
+        self.icon_name = tk.StringVar(value=saved_representation)
+        self.icon_size = tk.StringVar(
+            value=str(
+                self._last_snapshot_size
+                if self._snapshot_mode
+                else self._last_icon_size
+            )
+        )
+        self.default_description = tk.StringVar(
+            value=self.settings.get_text("insertion", "description", "Fluxo")
+        )
+        self.show_description = tk.BooleanVar(
+            value=self.settings.get_bool(
+                "insertion",
+                "show_description",
+                True,
+            )
+        )
         self.size_prompt = tk.StringVar(value="Tamanho do ícone:")
         self.size_unit = tk.StringVar(value="pt")
-        self._snapshot_mode = False
-        self._last_icon_size = DEFAULT_ICON_SIZE
-        self._last_snapshot_size = DEFAULT_SNAPSHOT_SIZE
 
         self._build_ui()
+        self._on_visual_mode_changed()
         self._bind_shortcuts()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Configure>", self._on_window_configure, add="+")
+        self._install_settings_traces()
         self._update_controls()
 
     def _build_ui(self) -> None:
@@ -1882,6 +2315,131 @@ class PdfAttachmentEditor(tk.Tk):
             )
             self.icon_size.set(str(self._last_icon_size))
 
+    def _install_settings_traces(self) -> None:
+        """Guarda automaticamente as opções após uma breve pausa."""
+
+        self._settings_trace_tokens: list[tuple[tk.Variable, str]] = []
+        for variable in (
+            self.default_description,
+            self.show_description,
+            self.icon_name,
+            self.icon_size,
+        ):
+            token = variable.trace_add("write", self._on_preference_changed)
+            self._settings_trace_tokens.append((variable, token))
+
+    def _on_preference_changed(self, *_args: object) -> None:
+        # Atualiza primeiro a configuração em memória. Assim, uma janela de
+        # PDF incorporado que grave o mesmo INI nunca escreve valores antigos.
+        self._store_insertion_preferences()
+        self._schedule_settings_save()
+
+    def _on_window_configure(self, event: tk.Event) -> None:
+        _track_normal_window_geometry(self, event)
+        if event.widget is self:
+            self._schedule_settings_save()
+
+    def _schedule_settings_save(self) -> None:
+        if not self.winfo_exists():
+            return
+        if self._settings_save_after_id is not None:
+            try:
+                self.after_cancel(self._settings_save_after_id)
+            except tk.TclError:
+                pass
+        self._settings_save_after_id = self.after(
+            SETTINGS_SAVE_DELAY_MS,
+            self._save_settings_now,
+        )
+
+    def _store_insertion_preferences(self) -> None:
+        representation = self.icon_name.get().strip()
+        if representation not in ICON_OPTIONS:
+            representation = "Paperclip"
+
+        try:
+            current_size = int(self.icon_size.get())
+        except (TypeError, ValueError):
+            current_size = (
+                self._last_snapshot_size
+                if self._using_snapshot()
+                else self._last_icon_size
+            )
+
+        if self._using_snapshot():
+            if current_size in SUPPORTED_SNAPSHOT_SIZES:
+                self._last_snapshot_size = current_size
+        elif current_size in SUPPORTED_ICON_SIZES:
+            self._last_icon_size = current_size
+
+        self.settings.set_value(
+            "insertion",
+            "description",
+            self.default_description.get(),
+        )
+        self.settings.set_value(
+            "insertion",
+            "show_description",
+            bool(self.show_description.get()),
+        )
+        self.settings.set_value(
+            "insertion",
+            "representation",
+            representation,
+        )
+        self.settings.set_value(
+            "insertion",
+            "icon_size",
+            self._last_icon_size,
+        )
+        self.settings.set_value(
+            "insertion",
+            "snapshot_width",
+            self._last_snapshot_size,
+        )
+
+    def _save_settings_now(self, show_warning: bool = False) -> None:
+        if self._settings_save_after_id is not None:
+            try:
+                self.after_cancel(self._settings_save_after_id)
+            except tk.TclError:
+                pass
+            self._settings_save_after_id = None
+
+        self._store_insertion_preferences()
+        _capture_window_placement(
+            self,
+            self.settings,
+            "main_window",
+            DEFAULT_MAIN_GEOMETRY,
+        )
+        if not self.settings.save() and self.settings.last_error:
+            if show_warning:
+                messagebox.showwarning(
+                    "Preferências não guardadas",
+                    "Não foi possível guardar as preferências da aplicação em:"
+                    f"\n\n{self.settings.path}\n\n{self.settings.last_error}",
+                    parent=self,
+                )
+            else:
+                print(
+                    f"Não foi possível guardar as preferências: "
+                    f"{self.settings.last_error}",
+                    file=sys.stderr,
+                )
+
+    def _toggle_fullscreen(self, _event: Optional[tk.Event] = None) -> str:
+        _toggle_window_fullscreen(self)
+        self._schedule_settings_save()
+        return "break"
+
+    def _on_escape(self, _event: Optional[tk.Event] = None) -> str:
+        if _window_is_fullscreen(self):
+            self._toggle_fullscreen()
+        else:
+            self._clear_selection()
+        return "break"
+
     def _bind_shortcuts(self) -> None:
         self.bind("<Control-o>", lambda _event: self.open_pdf())
         self.bind("<Control-s>", lambda _event: self.save_pdf())
@@ -1892,7 +2450,8 @@ class PdfAttachmentEditor(tk.Tk):
         self.bind("<Control-plus>", lambda _event: self.zoom_in())
         self.bind("<Control-equal>", lambda _event: self.zoom_in())
         self.bind("<Control-minus>", lambda _event: self.zoom_out())
-        self.bind("<Escape>", lambda _event: self._clear_selection())
+        self.bind("<F11>", self._toggle_fullscreen)
+        self.bind("<Escape>", self._on_escape)
 
     def _set_status(self, text: str) -> None:
         self.status_text.set(text)
@@ -2468,7 +3027,7 @@ class PdfAttachmentEditor(tk.Tk):
             page = self.doc.load_page(self.page_number)
             payload = _extract_attachment(page, region.annotation_xref)
             self._set_status(f"A abrir o PDF incorporado: {payload.filename}")
-            _open_attachment_payload(self, payload)
+            _open_attachment_payload(self, payload, self.settings)
             self._set_status(
                 f"PDF incorporado aberto na aplicação: {payload.filename}"
             )
@@ -2864,6 +3423,7 @@ class PdfAttachmentEditor(tk.Tk):
     def _on_close(self) -> None:
         if not self._confirm_abandon_changes():
             return
+        self._save_settings_now(show_warning=True)
         if self.doc is not None:
             self.doc.close()
         self.destroy()
@@ -2871,7 +3431,8 @@ class PdfAttachmentEditor(tk.Tk):
 
 def main() -> int:
     try:
-        app = PdfAttachmentEditor()
+        settings = SettingsManager()
+        app = PdfAttachmentEditor(settings)
         app.mainloop()
         return 0
     except tk.TclError as exc:
