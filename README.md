@@ -1,14 +1,33 @@
-# Editor e visualizador de anexos PDF - versão 2.4
+# Editor e visualizador de anexos PDF - versão 2.5
 
-Aplicação local e offline para incorporar PDFs dentro de outro PDF e visualizar os PDFs incorporados sem depender do Adobe Acrobat Reader ou de outro leitor externo.
+Aplicação local e offline para incorporar PDFs dentro de outro PDF e visualizar os ficheiros incorporados sem depender do Adobe Acrobat Reader ou de outro leitor externo.
 
-## Alterações da versão 2.4
+## Novidades da versão 2.5
 
-### Tamanho do ícone configurável
+### Descrição realmente opcional
 
-O ícone que representa o ficheiro incorporado deixou de ter o tamanho fixo e reduzido das versões anteriores.
+O campo **Descrição / texto visível** pode agora ficar totalmente vazio.
 
-Antes de inserir um novo anexo, é possível escolher:
+Quando o campo está vazio:
+
+- não é criada qualquer etiqueta de texto;
+- não é usado automaticamente o nome do ficheiro como descrição;
+- a descrição interna da anotação também fica vazia;
+- fica visível apenas o ícone ou o snapshot escolhido.
+
+A opção **Mostrar junto ao ícone ou snapshot** só produz uma etiqueta quando existe texto no campo de descrição. Assim, mesmo que a opção esteja ativada, um campo vazio não acrescenta nada à página.
+
+### Representação por ícone ou snapshot
+
+O menu **Representação** disponibiliza estas opções:
+
+- `Paperclip`
+- `PushPin`
+- `Tag`
+- `Graph`
+- `Sem ícone (snapshot)`
+
+Quando é escolhido um dos quatro ícones, a aplicação mantém o funcionamento anterior e permite selecionar o tamanho do ícone em pontos:
 
 - 24 pt
 - 32 pt
@@ -18,106 +37,58 @@ Antes de inserir um novo anexo, é possível escolher:
 - 56 pt
 - 64 pt
 
-O valor predefinido é **36 pt**.
+Quando é escolhida a opção **Sem ícone (snapshot)**, a aplicação:
 
-A aplicação redimensiona o próprio desenho normalizado da anotação `FileAttachment`, e não apenas a sua área de clique. Por isso, o ícone fica efetivamente maior no PDF guardado e nos visualizadores que apresentam anotações.
+1. abre o PDF que será incorporado;
+2. renderiza a primeira página;
+3. cria uma imagem proporcional dessa página;
+4. usa essa imagem como aparência da própria anotação `FileAttachment`;
+5. mantém toda a área da imagem clicável dentro da aplicação.
 
-### Descrição visível junto ao ícone
+O menu de tamanho muda automaticamente para **Largura do snapshot** e apresenta:
 
-O conteúdo do campo **Descrição / texto visível** é colocado junto ao ícone através de uma etiqueta clara e de elevado contraste.
+- 126 px
+- 256 px
+- 384 px
+- 512 px
 
-A etiqueta:
+A altura é calculada automaticamente para preservar a proporção da primeira página. Se a imagem não couber na página principal, a aplicação reduz-a proporcionalmente.
 
-- fica, por defeito, à direita do ícone;
-- passa automaticamente para a esquerda quando não existe espaço à direita;
-- ajusta a largura ao texto;
-- quebra descrições longas em várias linhas;
-- mantém a orientação correta em páginas rodadas;
-- também funciona como área clicável dentro desta aplicação.
+O valor em píxeis determina a resolução do snapshot. A largura visual no PDF é calculada para uma apresentação nominal de 96 dpi, usando 0,75 pontos PDF por píxel.
 
-A opção **Mostrar junto ao ícone** vem ativada. Pode ser desativada antes de inserir um anexo quando se pretende guardar apenas o ícone.
+### O snapshot continua a ser um anexo clicável
 
-O comando **Anular último** remove simultaneamente o ícone e a respetiva etiqueta.
+A imagem não é colocada como conteúdo solto da página. É guardada no `appearance stream` da própria anotação `FileAttachment`.
 
-Estas alterações são aplicadas aos novos anexos inseridos com a versão 2.4. Anexos criados anteriormente continuam funcionais, mas mantêm a aparência com que foram originalmente guardados.
+Isto permite que:
 
-## Alteração mantida da versão 2.3
-
-A aplicação passou a utilizar o ícone próprio incluído no ficheiro:
-
-```text
-editor_visualizador_anexos_pdf.ico
-```
-
-O ícone é aplicado:
-
-- à janela principal;
-- às janelas dos PDFs incorporados;
-- à barra de tarefas do Windows, conforme o comportamento do sistema;
-- ao executável criado com PyInstaller;
-- ao ficheiro apresentado no Explorador do Windows.
-
-O mesmo código funciona quando a aplicação é executada diretamente pelo Python e quando é empacotada num executável PyInstaller. No modo executável, o programa procura automaticamente o ícone na pasta temporária de recursos criada pelo PyInstaller.
-
-O ficheiro do manual passou a chamar-se `README.md`.
-
-### Conteúdo do ficheiro ICO
-
-O ficheiro fornecido contém as seguintes resoluções:
-
-- 16 x 16 px
-- 20 x 20 px
-- 24 x 24 px
-- 32 x 32 px
-- 40 x 40 px
-- 48 x 48 px
-- 64 x 64 px
-- 128 x 128 px
-- 256 x 256 px
-
-Estas dimensões permitem ao Windows escolher a versão mais adequada para menus, janelas, barra de tarefas, atalhos e Explorador de Ficheiros.
-
-## Alteração mantida da versão 2.2
-
-A janela usada para apresentar um PDF incorporado é uma janela normal e totalmente redimensionável.
-
-É possível:
-
-- arrastar qualquer margem ou canto da janela;
-- maximizar e restaurar a janela através dos controlos do Windows;
-- mover livremente a janela para outro monitor;
-- continuar a navegar e abrir anexos internos depois do redimensionamento;
-- ajustar automaticamente o conteúdo à nova largura da janela.
-
-A janela deixou de ser criada como `transient`, porque em determinados ambientes Windows uma janela transitória pode ser tratada como uma caixa de diálogo e perder os controlos normais de redimensionamento.
-
-### Comportamento do zoom durante o redimensionamento
-
-O PDF incorporado abre em modo **Ajustar largura**.
-
-Enquanto esse modo estiver ativo:
-
-1. o utilizador redimensiona ou maximiza a janela;
-2. a aplicação aguarda brevemente pelo fim do gesto;
-3. o zoom é recalculado com a nova largura disponível;
-4. a página volta a ocupar a largura da janela.
-
-A pequena espera evita renderizar novamente a página a cada píxel durante o arrastamento da moldura.
-
-Quando se usam os botões `+` ou `-`, o ajuste automático é desativado para preservar o zoom manual. O botão **Ajustar largura**, ou o atalho `Ctrl+0`, volta a ativar o acompanhamento automático da largura da janela.
-
-## Correção mantida da versão 2.1
-
-O zoom inicial do PDF incorporado só é calculado depois de a nova janela receber a sua largura real. Isto evita aberturas incorretas, por exemplo a 38%, causadas por um cálculo prematuro sobre um `Canvas` ainda não dimensionado.
+- o duplo clique sobre a imagem abra o PDF incorporado;
+- a imagem e o ficheiro sejam sempre tratados como um único elemento;
+- **Anular último** remova simultaneamente o snapshot, o anexo e a eventual descrição;
+- o PDF incorporado continue a poder ser extraído integralmente;
+- a aparência seja apresentada por diferentes motores de renderização PDF.
 
 ## Comportamento do duplo clique
 
 A aplicação distingue automaticamente dois casos:
 
-1. **Duplo clique sobre um ícone ou sobre a descrição visível associada**: extrai o PDF da anotação e abre-o numa nova janela do visualizador interno.
-2. **Duplo clique fora de um ícone ou descrição associada**: abre a janela de seleção para incorporar um novo PDF nessa posição.
+1. **Duplo clique sobre um ícone, snapshot ou descrição associada**: extrai o PDF da anotação e abre-o numa nova janela do visualizador interno.
+2. **Duplo clique fora de um anexo existente**: abre a janela de seleção para incorporar um novo PDF nessa posição.
 
-Quando o cursor passa sobre um ícone ou uma descrição associada, muda para uma mão e a barra de estado mostra a descrição e o nome do ficheiro incorporado.
+Quando o cursor passa sobre um ícone, snapshot ou descrição associada, muda para uma mão e a barra de estado apresenta a descrição, quando existe, ou o nome do ficheiro.
+
+## Descrição visível
+
+Quando existe texto no campo de descrição e a opção **Mostrar junto ao ícone ou snapshot** está ativada, a aplicação cria uma etiqueta clara e clicável.
+
+A etiqueta:
+
+- fica preferencialmente à direita ou à esquerda da representação;
+- pode passar para cima ou para baixo quando não existe espaço lateral;
+- ajusta a largura ao texto;
+- quebra descrições longas em várias linhas;
+- mantém a orientação correta em páginas rodadas;
+- funciona como área clicável dentro desta aplicação.
 
 ## Funcionalidades
 
@@ -131,10 +102,12 @@ Quando o cursor passa sobre um ícone ou uma descrição associada, muda para um
 - Permite guardar uma cópia local do PDF incorporado.
 - Permite abrir anexos dentro de outros PDFs incorporados.
 - Incorpora novos PDFs com os ícones `Paperclip`, `PushPin`, `Tag` ou `Graph`.
-- Permite escolher o tamanho do ícone entre 24 pt e 64 pt.
-- Apresenta a descrição do anexo numa etiqueta visível junto ao ícone.
-- Permite abrir o anexo através de duplo clique no ícone ou na etiqueta.
-- Mantém a função para anular o último anexo e a respetiva etiqueta.
+- Permite substituir o ícone por um snapshot da primeira página do PDF incorporado.
+- Permite escolher tamanhos diferentes para ícones e snapshots.
+- Permite deixar a descrição completamente vazia.
+- Apresenta uma descrição opcional numa etiqueta visível.
+- Permite abrir o anexo através de duplo clique no ícone, snapshot ou etiqueta.
+- Mantém a função para anular o último anexo e a respetiva aparência.
 - Guarda o resultado num novo PDF, sem substituir o original.
 - Usa um ícone próprio na aplicação e no executável Windows.
 
@@ -182,23 +155,73 @@ py editor_anexos_pdf.py
 
 1. Premir **Abrir PDF** e escolher o PDF principal.
 2. Navegar até à página pretendida.
-3. Definir a descrição que deve aparecer junto ao ícone.
-4. Escolher o tipo e o tamanho do ícone.
-5. Manter ativa, ou desativar, a opção **Mostrar junto ao ícone**.
-6. Fazer duplo clique numa posição sem anexo.
-7. Escolher o PDF que será incorporado.
-8. Premir **Guardar como...**.
+3. Escrever uma descrição ou deixar o campo vazio.
+4. Manter ou desativar **Mostrar junto ao ícone ou snapshot**.
+5. Em **Representação**, escolher um ícone ou **Sem ícone (snapshot)**.
+6. Escolher o tamanho pretendido.
+7. Fazer duplo clique numa posição sem anexo.
+8. Escolher o PDF que será incorporado.
+9. Premir **Guardar como...**.
+
+### Resultado com descrição vazia
+
+```text
+Campo de descrição vazio
+        +
+ícone selecionado
+        =
+apenas o ícone
+```
+
+ou:
+
+```text
+Campo de descrição vazio
+        +
+Sem ícone (snapshot)
+        =
+apenas a imagem da primeira página
+```
+
+### Resultado com descrição preenchida
+
+```text
+Ícone ou snapshot
+        +
+etiqueta com a descrição
+```
 
 ## Utilização como visualizador
 
-1. Abrir na aplicação um PDF que contenha ícones de ficheiros incorporados.
-2. Passar o cursor sobre o ícone ou sobre a descrição associada. O cursor muda para uma mão.
-3. Fazer duplo clique no ícone ou na descrição.
+1. Abrir na aplicação um PDF que contenha ficheiros incorporados.
+2. Passar o cursor sobre o ícone, snapshot ou descrição associada.
+3. Fazer duplo clique nessa área.
 4. O PDF incorporado abre numa nova janela da própria aplicação.
 5. Redimensionar ou maximizar a janela conforme necessário.
 6. Usar **Guardar cópia...** quando for necessário extrair o ficheiro.
 
 O PDF incorporado é aberto diretamente a partir dos bytes guardados no documento. Não é necessário instalar um leitor de PDF adicional.
+
+## PDFs protegidos
+
+Um PDF protegido pode ser incorporado normalmente.
+
+Quando é usada a opção de snapshot, a aplicação precisa de abrir a primeira página para gerar a imagem. Nesse caso, solicita a palavra-passe. A palavra-passe é utilizada apenas durante essa operação e não é guardada pela aplicação.
+
+Se a introdução da palavra-passe for cancelada, a inserção do snapshot também é cancelada e o documento principal não é alterado.
+
+## Zoom e redimensionamento do visualizador interno
+
+O PDF incorporado abre em modo **Ajustar largura**.
+
+Enquanto esse modo estiver ativo:
+
+1. o utilizador redimensiona ou maximiza a janela;
+2. a aplicação aguarda brevemente pelo fim do gesto;
+3. o zoom é recalculado com a nova largura disponível;
+4. a página volta a ocupar a largura da janela.
+
+Quando são usados os botões `+` ou `-`, o ajuste automático é desativado para preservar o zoom manual. O botão **Ajustar largura**, ou o atalho `Ctrl+0`, volta a ativar o acompanhamento automático da largura da janela.
 
 ## Atalhos
 
@@ -221,7 +244,7 @@ O PDF incorporado é aberto diretamente a partir dos bytes guardados no document
 
 ## Criar um executável Windows com o ícone
 
-A criação do executável deve ser feita no Windows. Confirme primeiro que estes três ficheiros estão na mesma pasta:
+A criação do executável deve ser feita no Windows. Confirme primeiro que estes ficheiros estão na mesma pasta:
 
 ```text
 editor_anexos_pdf.py
@@ -265,9 +288,11 @@ As pastas `build`, `dist` e o ficheiro `EditorAnexosPDF.spec` podem ser removido
 
 ## Limites importantes
 
+- O snapshot utiliza apenas a primeira página do PDF incorporado.
+- Um snapshot de maior resolução aumenta o tamanho do PDF final.
 - O duplo clique interno funciona com anotações do tipo `FileAttachment`, que é o mesmo tipo criado pela aplicação.
-- A etiqueta visível é associada ao anexo pela própria aplicação. Noutros leitores de PDF, o ícone continua a ser o elemento normalizado que abre o ficheiro incorporado.
-- Um anexo sem ícone na página não pode ser ativado por coordenadas.
+- Noutros leitores de PDF, o gesto exato para abrir um anexo depende do próprio leitor.
+- A etiqueta de descrição é associada ao anexo pela aplicação. Em leitores externos, o ícone ou snapshot continua a ser a área principal da anotação.
 - Se uma anotação contiver um ficheiro que não seja um PDF válido, a aplicação permite guardar uma cópia, mas não o consegue apresentar como PDF.
 - Alterar um PDF assinado digitalmente pode invalidar a assinatura.
 - O PyMuPDF é disponibilizado sob a licença AGPL. A utilização e distribuição da aplicação devem respeitar essa licença.
@@ -276,7 +301,11 @@ As pastas `build`, `dist` e o ficheiro `EditorAnexosPDF.spec` podem ser removido
 
 A pasta `EXEMPLO` contém `EXEMPLO_COM_ANEXOS.pdf`.
 
-1. Abrir esse PDF na aplicação.
-2. Fazer duplo clique no ícone amarelo do documento principal.
-3. Redimensionar ou maximizar a janela que se abre.
-4. Fazer duplo clique no segundo ícone amarelo para abrir o anexo interno.
+O exemplo inclui:
+
+- um ícone grande sem descrição;
+- um snapshot de 126 px sem descrição;
+- um snapshot de 256 px com a descrição `Fluxo detalhado`;
+- um snapshot numa página rodada a 90 graus.
+
+Todos estes elementos contêm o mesmo PDF incorporado e podem ser abertos por duplo clique dentro da aplicação.

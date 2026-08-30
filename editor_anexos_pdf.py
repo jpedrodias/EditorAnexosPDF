@@ -3,12 +3,13 @@
 
 Funcionamento principal:
 - abre um PDF principal e mostra uma página de cada vez;
-- um duplo clique sobre um ícone FileAttachment abre o PDF incorporado
-  dentro da própria aplicação;
-- um duplo clique fora de um ícone pede a escolha de outro PDF e cria uma
+- um duplo clique sobre um ícone, snapshot ou descrição associada abre o
+  PDF incorporado dentro da própria aplicação;
+- um duplo clique fora de um anexo pede a escolha de outro PDF e cria uma
   anotação FileAttachment na posição escolhida;
-- permite escolher o tamanho visual do ícone e apresentar a descrição numa
-  etiqueta visível e clicável junto ao anexo;
+- permite representar o anexo por um ícone normalizado ou por um snapshot da
+  primeira página do PDF incorporado;
+- permite apresentar uma descrição opcional numa etiqueta visível e clicável;
 - permite guardar uma nova cópia do PDF principal e extrair uma cópia dos
   PDFs incorporados.
 
@@ -18,9 +19,11 @@ Dependências:
 
 from __future__ import annotations
 
+import base64
 import re
 import sys
 import uuid
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -44,11 +47,18 @@ except ImportError as exc:  # pragma: no cover - apenas para arranque sem depend
 
 
 APP_NAME = "Editor e visualizador de anexos PDF"
-APP_VERSION = "2.4"
+APP_VERSION = "2.5"
 ICON_FILENAME = "editor_visualizador_anexos_pdf.ico"
+SNAPSHOT_OPTION = "Sem ícone (snapshot)"
 SUPPORTED_ICONS = ("Paperclip", "PushPin", "Tag", "Graph")
+ICON_OPTIONS = SUPPORTED_ICONS + (SNAPSHOT_OPTION,)
 SUPPORTED_ICON_SIZES = (24, 32, 36, 40, 48, 56, 64)
+SUPPORTED_SNAPSHOT_SIZES = (126, 256, 384, 512)
 DEFAULT_ICON_SIZE = 36
+DEFAULT_SNAPSHOT_SIZE = 256
+SNAPSHOT_POINTS_PER_PIXEL = 0.75
+SNAPSHOT_BORDER_WIDTH = 0.8
+SNAPSHOT_BORDER_COLOR = (0.45, 0.49, 0.55)
 MIN_ZOOM = 0.25
 MAX_ZOOM = 5.0
 ZOOM_STEP = 1.20
@@ -205,6 +215,148 @@ def _pdf_number_list(value: str) -> list[float]:
     ]
 
 
+def _set_attachment_description(
+    document: pymupdf.Document,
+    annotation: pymupdf.Annot,
+    description: str,
+) -> None:
+    """Guarda a descrição exatamente como foi indicada, incluindo vazio."""
+
+    pdf_text = pymupdf.get_pdf_str(description.strip())
+    document.xref_set_key(annotation.xref, "FS/Desc", pdf_text)
+    document.xref_set_key(annotation.xref, "Contents", pdf_text)
+
+
+def _create_pdf_snapshot(
+    parent: tk.Misc,
+    pdf_data: bytes,
+    filename: str,
+    target_width_pixels: int,
+) -> Optional[Image.Image]:
+    """Renderiza a primeira página do PDF incorporado para uma imagem RGB."""
+
+    document: Optional[pymupdf.Document] = None
+    try:
+        document = pymupdf.open(stream=pdf_data, filetype="pdf")
+        if not document.is_pdf or len(document) == 0:
+            raise ValueError("O PDF escolhido não contém páginas válidas.")
+
+        while document.needs_pass:
+            password = simpledialog.askstring(
+                "PDF protegido",
+                f"Introduza a palavra-passe de {filename} para criar o snapshot:",
+                parent=parent,
+                show="*",
+            )
+            if password is None:
+                return None
+            if document.authenticate(password):
+                break
+            messagebox.showerror(
+                "Palavra-passe incorreta",
+                "A palavra-passe indicada não permite abrir o PDF.",
+                parent=parent,
+            )
+
+        page = document.load_page(0)
+        page_width = max(float(page.rect.width), 1.0)
+        requested_width = max(32, int(target_width_pixels))
+        scale = requested_width / page_width
+        pixmap = page.get_pixmap(
+            matrix=pymupdf.Matrix(scale, scale),
+            colorspace=pymupdf.csRGB,
+            alpha=False,
+            annots=True,
+        )
+        return Image.frombytes(
+            "RGB",
+            (pixmap.width, pixmap.height),
+            pixmap.samples,
+        )
+    finally:
+        if document is not None:
+            document.close()
+
+
+def _set_file_attachment_snapshot_appearance(
+    document: pymupdf.Document,
+    page: pymupdf.Page,
+    annotation: pymupdf.Annot,
+    target_rect: pymupdf.Rect,
+    snapshot: Image.Image,
+) -> None:
+    """Substitui o ícone da anotação por um snapshot clicável do PDF.
+
+    O snapshot é guardado no appearance stream da própria anotação
+    FileAttachment. Assim, a imagem e o ficheiro incorporado constituem um
+    único elemento e são removidos em conjunto pela função Anular último.
+    """
+
+    target = pymupdf.Rect(target_rect)
+    target.normalize()
+    if target.is_empty or target.width <= 0 or target.height <= 0:
+        raise ValueError("O tamanho escolhido para o snapshot não é válido.")
+
+    image = snapshot.convert("RGB")
+    page_rotation = int(page.rotation or 0) % 360
+    if page_rotation:
+        # A página será rodada pelo visualizador. A rotação inversa visual é
+        # obtida rodando a imagem no sentido anti-horário antes de a incorporar.
+        image = image.rotate(page_rotation, expand=True)
+
+    compressed = zlib.compress(image.tobytes(), level=9)
+    encoded = base64.a85encode(compressed, adobe=False, wrapcol=0) + b"~>"
+
+    border_inset = SNAPSHOT_BORDER_WIDTH / 2
+    border_width = max(0.0, target.width - SNAPSHOT_BORDER_WIDTH)
+    border_height = max(0.0, target.height - SNAPSHOT_BORDER_WIDTH)
+    red, green, blue = SNAPSHOT_BORDER_COLOR
+    appearance_stream = (
+        b"q\n"
+        + (
+            f"{target.width:.8f} 0 0 {target.height:.8f} 0 0 cm\n"
+        ).encode("ascii")
+        + b"BI\n"
+        + f"/W {image.width}\n/H {image.height}\n".encode("ascii")
+        + b"/CS /RGB\n/BPC 8\n/F [/A85 /Fl]\nID\n"
+        + encoded
+        + b"\nEI\nQ\n"
+        + (
+            f"{red:.4f} {green:.4f} {blue:.4f} RG\n"
+            f"{SNAPSHOT_BORDER_WIDTH:.4f} w\n"
+            f"{border_inset:.4f} {border_inset:.4f} "
+            f"{border_width:.4f} {border_height:.4f} re S\n"
+        ).encode("ascii")
+    )
+
+    ap_type, ap_reference = document.xref_get_key(annotation.xref, "AP/N")
+    if ap_type != "xref":
+        raise ValueError("A anotação não contém uma aparência normal válida.")
+    ap_xref = int(ap_reference.split()[0])
+
+    pdf_rect = target * ~page.transformation_matrix
+    pdf_rect.normalize()
+    document.xref_set_key(
+        annotation.xref,
+        "Rect",
+        (
+            f"[{pdf_rect.x0:.8f} {pdf_rect.y0:.8f} "
+            f"{pdf_rect.x1:.8f} {pdf_rect.y1:.8f}]"
+        ),
+    )
+    # /Name é opcional. Retirá-lo impede que alguns leitores substituam a
+    # aparência personalizada por um ícone normalizado.
+    document.xref_set_key(annotation.xref, "Name", "null")
+    document.xref_set_key(
+        ap_xref,
+        "BBox",
+        f"[0 0 {target.width:.8f} {target.height:.8f}]",
+    )
+    document.xref_set_key(ap_xref, "Matrix", "[1 0 0 1 0 0]")
+    document.xref_set_key(ap_xref, "Resources", "<<>>")
+    document.update_stream(ap_xref, appearance_stream)
+
+
 def _scale_file_attachment_appearance(
     document: pymupdf.Document,
     page: pymupdf.Page,
@@ -350,47 +502,67 @@ def _calculate_attachment_layout(
     page: pymupdf.Page,
     displayed_x: float,
     displayed_y: float,
-    icon_size: float,
+    visual_width: float,
+    visual_height: float,
     description: str,
     show_label: bool,
 ) -> AttachmentLayout:
-    """Calcula o ícone e a etiqueta na orientação apresentada da página."""
+    """Calcula o ícone ou snapshot e a etiqueta na orientação apresentada."""
 
     page_width = float(page.rect.width)
     page_height = float(page.rect.height)
-    safe_icon_size = min(max(float(icon_size), 16.0), page_width, page_height)
+    requested_width = max(float(visual_width), 16.0)
+    requested_height = max(float(visual_height), 16.0)
+    fit_scale = min(
+        1.0,
+        page_width / requested_width if requested_width else 1.0,
+        page_height / requested_height if requested_height else 1.0,
+    )
+    safe_width = requested_width * fit_scale
+    safe_height = requested_height * fit_scale
 
-    icon_x = min(max(0.0, displayed_x), max(0.0, page_width - safe_icon_size))
-    icon_y = min(max(0.0, displayed_y), max(0.0, page_height - safe_icon_size))
-    icon_rect = pymupdf.Rect(
-        icon_x,
-        icon_y,
-        icon_x + safe_icon_size,
-        icon_y + safe_icon_size,
+    visual_x = min(max(0.0, displayed_x), max(0.0, page_width - safe_width))
+    visual_y = min(max(0.0, displayed_y), max(0.0, page_height - safe_height))
+    visual_rect = pymupdf.Rect(
+        visual_x,
+        visual_y,
+        visual_x + safe_width,
+        visual_y + safe_height,
     )
 
-    if not show_label or not description.strip():
+    clean_description = description.strip()
+    if not show_label or not clean_description:
         return AttachmentLayout(
-            icon_rect=_rect_tuple(icon_rect),
+            icon_rect=_rect_tuple(visual_rect),
             label_rect=None,
             label_text="",
             label_font_size=0.0,
         )
 
+    font_reference = min(safe_width, safe_height, 64.0)
     font_size = min(
         LABEL_MAX_FONT_SIZE,
-        max(LABEL_MIN_FONT_SIZE, safe_icon_size * 0.38),
+        max(LABEL_MIN_FONT_SIZE, font_reference * 0.38),
     )
-    maximum_label_width = min(
-        LABEL_MAX_WIDTH,
-        max(
-            LABEL_MIN_WIDTH,
-            page_width - safe_icon_size - LABEL_GAP - 4.0,
-        ),
-    )
+
+    right_space = max(0.0, page_width - visual_rect.x1 - LABEL_GAP)
+    left_space = max(0.0, visual_rect.x0 - LABEL_GAP)
+    place_side: Optional[str] = None
+    if max(right_space, left_space) >= LABEL_MIN_WIDTH:
+        place_side = "right" if right_space >= left_space else "left"
+        maximum_label_width = min(
+            LABEL_MAX_WIDTH,
+            right_space if place_side == "right" else left_space,
+        )
+    else:
+        maximum_label_width = min(
+            LABEL_MAX_WIDTH,
+            max(LABEL_MIN_WIDTH, page_width - 8.0),
+        )
+
     maximum_text_width = max(24.0, maximum_label_width - 2 * LABEL_PADDING_X)
     label_lines = _wrap_label_text(
-        description.strip(),
+        clean_description,
         maximum_text_width,
         LABEL_FONT_NAME,
         font_size,
@@ -411,16 +583,24 @@ def _calculate_attachment_layout(
     )
     label_height = min(label_height, page_height)
 
-    right_x = icon_rect.x1 + LABEL_GAP
-    left_x = icon_rect.x0 - LABEL_GAP - label_width
-    if right_x + label_width <= page_width:
-        label_x = right_x
-    elif left_x >= 0:
-        label_x = left_x
+    if place_side == "right":
+        label_x = visual_rect.x1 + LABEL_GAP
+        label_y = visual_rect.y0 + (safe_height - label_height) / 2
+    elif place_side == "left":
+        label_x = visual_rect.x0 - LABEL_GAP - label_width
+        label_y = visual_rect.y0 + (safe_height - label_height) / 2
     else:
-        label_x = min(max(0.0, right_x), max(0.0, page_width - label_width))
+        below_y = visual_rect.y1 + LABEL_GAP
+        above_y = visual_rect.y0 - LABEL_GAP - label_height
+        label_x = visual_rect.x0 + (safe_width - label_width) / 2
+        if below_y + label_height <= page_height:
+            label_y = below_y
+        elif above_y >= 0:
+            label_y = above_y
+        else:
+            label_y = min(max(0.0, below_y), max(0.0, page_height - label_height))
 
-    label_y = icon_rect.y0 + (safe_icon_size - label_height) / 2
+    label_x = min(max(0.0, label_x), max(0.0, page_width - label_width))
     label_y = min(max(0.0, label_y), max(0.0, page_height - label_height))
     label_rect = pymupdf.Rect(
         label_x,
@@ -430,12 +610,11 @@ def _calculate_attachment_layout(
     )
 
     return AttachmentLayout(
-        icon_rect=_rect_tuple(icon_rect),
+        icon_rect=_rect_tuple(visual_rect),
         label_rect=_rect_tuple(label_rect),
         label_text=wrapped_text,
         label_font_size=font_size,
     )
-
 
 def _add_visible_label_annotation(
     page: pymupdf.Page,
@@ -480,7 +659,7 @@ def _add_visible_label_annotation(
 
 
 def _safe_attachment_metadata(annotation: pymupdf.Annot) -> tuple[str, str]:
-    """Obtém nome e descrição, tolerando diferenças entre versões do PyMuPDF."""
+    """Obtém nome e descrição, preservando descrições verdadeiramente vazias."""
 
     try:
         file_info = annotation.file_info or {}
@@ -501,12 +680,25 @@ def _safe_attachment_metadata(annotation: pymupdf.Annot) -> tuple[str, str]:
     description = (
         file_info.get("desc")
         or file_info.get("description")
-        or annotation_info.get("subject")
         or annotation_info.get("content")
-        or filename
+        or ""
     )
-    return str(filename), str(description)
+    subject = str(annotation_info.get("subject") or "")
+    if (
+        not str(description).strip()
+        and subject
+        and not subject.startswith(ATTACHMENT_SUBJECT_PREFIX)
+        and not subject.startswith(LABEL_SUBJECT_PREFIX)
+    ):
+        description = subject
 
+    return str(filename), str(description).strip()
+
+
+def _attachment_display_text(description: str, filename: str) -> str:
+    """Texto de interface para um anexo sem forçar uma descrição no PDF."""
+
+    return description.strip() or filename
 
 def _collect_attachment_regions(page: pymupdf.Page) -> list[AttachmentRegion]:
     """Recolhe ícones e etiquetas associadas para deteção do clique."""
@@ -731,7 +923,7 @@ class EmbeddedPdfViewer(tk.Toplevel):
         self.doc = document
         self.pdf_data = bytes(pdf_data)
         self.filename = Path(filename).name or "anexo.pdf"
-        self.description = description or self.filename
+        self.description = description.strip()
         self.page_number = 0
         self.zoom = 1.15
         self.photo_image: Optional[ImageTk.PhotoImage] = None
@@ -750,7 +942,7 @@ class EmbeddedPdfViewer(tk.Toplevel):
         self.zoom_text = tk.StringVar(value="115%")
         self.status_text = tk.StringVar(
             value=(
-                "PDF incorporado aberto. Duplo clique noutro ícone ou na respetiva "
+                "PDF incorporado aberto. Duplo clique noutro ícone, snapshot ou "
                 "descrição para abrir um anexo interno."
             )
         )
@@ -821,7 +1013,10 @@ class EmbeddedPdfViewer(tk.Toplevel):
         ttk.Label(information, text="Ficheiro:").pack(side=tk.LEFT)
         ttk.Label(information, text=self.filename).pack(side=tk.LEFT, padx=(5, 16))
         ttk.Label(information, text="Descrição:").pack(side=tk.LEFT)
-        ttk.Label(information, text=self.description).pack(side=tk.LEFT, padx=(5, 0))
+        ttk.Label(
+            information,
+            text=self.description or "(sem descrição)",
+        ).pack(side=tk.LEFT, padx=(5, 0))
 
         viewer = ttk.Frame(self)
         viewer.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -1074,8 +1269,8 @@ class EmbeddedPdfViewer(tk.Toplevel):
             return
         self.canvas.configure(cursor="hand2")
         self.status_text.set(
-            f"Duplo clique no ícone ou na descrição para abrir: "
-            f"{region.description} ({region.filename})"
+            f"Duplo clique no ícone, snapshot ou descrição para abrir: "
+            f"{_attachment_display_text(region.description, region.filename)}"
         )
 
     def _on_mouse_leave(self, _event: tk.Event) -> None:
@@ -1187,14 +1382,19 @@ class PdfAttachmentEditor(tk.Tk):
         self.zoom_text = tk.StringVar(value="125%")
         self.status_text = tk.StringVar(
             value=(
-                "Abra um PDF. Duplo clique num ícone ou na descrição para abrir "
-                "o anexo; noutro ponto, para adicionar um PDF."
+                "Abra um PDF. Duplo clique num ícone, snapshot ou descrição para "
+                "abrir o anexo; noutro ponto, para adicionar um PDF."
             )
         )
         self.icon_name = tk.StringVar(value="Paperclip")
         self.icon_size = tk.StringVar(value=str(DEFAULT_ICON_SIZE))
         self.default_description = tk.StringVar(value="Fluxo")
         self.show_description = tk.BooleanVar(value=True)
+        self.size_prompt = tk.StringVar(value="Tamanho do ícone:")
+        self.size_unit = tk.StringVar(value="pt")
+        self._snapshot_mode = False
+        self._last_icon_size = DEFAULT_ICON_SIZE
+        self._last_snapshot_size = DEFAULT_SNAPSHOT_SIZE
 
         self._build_ui()
         self._bind_shortcuts()
@@ -1279,41 +1479,49 @@ class PdfAttachmentEditor(tk.Tk):
         )
         ttk.Checkbutton(
             description_row,
-            text="Mostrar junto ao ícone",
+            text="Mostrar junto ao ícone ou snapshot",
             variable=self.show_description,
         ).pack(side=tk.LEFT)
 
         appearance_row = ttk.Frame(options)
         appearance_row.pack(side=tk.TOP, fill=tk.X, pady=(5, 0))
 
-        ttk.Label(appearance_row, text="Ícone:").pack(side=tk.LEFT)
-        icon_combo = ttk.Combobox(
+        ttk.Label(appearance_row, text="Representação:").pack(side=tk.LEFT)
+        self.icon_combo = ttk.Combobox(
             appearance_row,
             textvariable=self.icon_name,
-            values=SUPPORTED_ICONS,
-            width=12,
+            values=ICON_OPTIONS,
+            width=24,
             state="readonly",
         )
-        icon_combo.pack(side=tk.LEFT, padx=(5, 14))
+        self.icon_combo.pack(side=tk.LEFT, padx=(5, 14))
+        self.icon_combo.bind(
+            "<<ComboboxSelected>>",
+            self._on_visual_mode_changed,
+        )
 
-        ttk.Label(appearance_row, text="Tamanho:").pack(side=tk.LEFT)
-        size_combo = ttk.Combobox(
+        ttk.Label(appearance_row, textvariable=self.size_prompt).pack(side=tk.LEFT)
+        self.size_combo = ttk.Combobox(
             appearance_row,
             textvariable=self.icon_size,
             values=tuple(str(value) for value in SUPPORTED_ICON_SIZES),
             width=5,
             state="readonly",
         )
-        size_combo.pack(side=tk.LEFT, padx=(5, 4))
-        ttk.Label(appearance_row, text="pt").pack(side=tk.LEFT, padx=(0, 14))
+        self.size_combo.pack(side=tk.LEFT, padx=(5, 4))
+        ttk.Label(appearance_row, textvariable=self.size_unit).pack(
+            side=tk.LEFT,
+            padx=(0, 14),
+        )
 
         ttk.Label(
             options,
             text=(
-                "Duplo clique no ícone ou no texto: abrir. "
+                "Selecione um ícone ou escolha Sem ícone (snapshot). "
+                "Duplo clique no ícone, imagem ou texto: abrir. "
                 "Duplo clique noutro ponto: incorporar um novo PDF."
             ),
-            wraplength=700,
+            wraplength=900,
             justify=tk.LEFT,
         ).pack(side=tk.TOP, fill=tk.X, pady=(5, 0))
 
@@ -1352,6 +1560,43 @@ class PdfAttachmentEditor(tk.Tk):
             anchor=tk.W,
         )
         status_bar.pack(side=tk.BOTTOM, fill=tk.X)
+
+    def _using_snapshot(self) -> bool:
+        selected = self.icon_name.get().strip()
+        return not selected or selected == SNAPSHOT_OPTION
+
+    def _on_visual_mode_changed(self, _event: Optional[tk.Event] = None) -> None:
+        """Troca os tamanhos e a unidade conforme a representação escolhida."""
+
+        try:
+            current_size = int(self.icon_size.get())
+        except (TypeError, ValueError):
+            current_size = (
+                self._last_snapshot_size if self._snapshot_mode else self._last_icon_size
+            )
+
+        if self._snapshot_mode:
+            if current_size in SUPPORTED_SNAPSHOT_SIZES:
+                self._last_snapshot_size = current_size
+        elif current_size in SUPPORTED_ICON_SIZES:
+            self._last_icon_size = current_size
+
+        new_snapshot_mode = self._using_snapshot()
+        self._snapshot_mode = new_snapshot_mode
+        if new_snapshot_mode:
+            self.size_prompt.set("Largura do snapshot:")
+            self.size_unit.set("px")
+            self.size_combo.configure(
+                values=tuple(str(value) for value in SUPPORTED_SNAPSHOT_SIZES)
+            )
+            self.icon_size.set(str(self._last_snapshot_size))
+        else:
+            self.size_prompt.set("Tamanho do ícone:")
+            self.size_unit.set("pt")
+            self.size_combo.configure(
+                values=tuple(str(value) for value in SUPPORTED_ICON_SIZES)
+            )
+            self.icon_size.set(str(self._last_icon_size))
 
     def _bind_shortcuts(self) -> None:
         self.bind("<Control-o>", lambda _event: self.open_pdf())
@@ -1469,8 +1714,8 @@ class PdfAttachmentEditor(tk.Tk):
 
             self.after_idle(self.fit_width)
             self._set_status(
-                "PDF aberto. Duplo clique num ícone ou na descrição para abrir "
-                "o anexo; noutro ponto, para adicionar um PDF."
+                "PDF aberto. Duplo clique num ícone, snapshot ou descrição para "
+                "abrir o anexo; noutro ponto, para adicionar um PDF."
             )
         except Exception as exc:
             if new_doc is not None:
@@ -1607,57 +1852,99 @@ class PdfAttachmentEditor(tk.Tk):
             )
             return
 
-        description = self.default_description.get().strip() or attachment_path.stem
+        description = self.default_description.get().strip()
+        use_snapshot = self._using_snapshot()
         try:
-            selected_icon_size = int(self.icon_size.get())
+            selected_size = int(self.icon_size.get())
         except (TypeError, ValueError):
-            selected_icon_size = DEFAULT_ICON_SIZE
+            selected_size = (
+                DEFAULT_SNAPSHOT_SIZE if use_snapshot else DEFAULT_ICON_SIZE
+            )
+
+        if use_snapshot and selected_size not in SUPPORTED_SNAPSHOT_SIZES:
+            selected_size = DEFAULT_SNAPSHOT_SIZE
+        elif not use_snapshot and selected_size not in SUPPORTED_ICON_SIZES:
+            selected_size = DEFAULT_ICON_SIZE
 
         attachment_xref: Optional[int] = None
         label_xref: Optional[int] = None
 
         try:
             attachment_data = attachment_path.read_bytes()
-            with pymupdf.open(stream=attachment_data, filetype="pdf") as validation_doc:
-                if len(validation_doc) == 0:
-                    raise ValueError("O PDF escolhido não contém páginas.")
+            snapshot: Optional[Image.Image] = None
+            if use_snapshot:
+                snapshot = _create_pdf_snapshot(
+                    self,
+                    attachment_data,
+                    attachment_path.name,
+                    selected_size,
+                )
+                if snapshot is None:
+                    self._set_status("A inserção do snapshot foi cancelada.")
+                    return
+                visual_width = selected_size * SNAPSHOT_POINTS_PER_PIXEL
+                visual_height = visual_width * snapshot.height / max(snapshot.width, 1)
+            else:
+                with pymupdf.open(
+                    stream=attachment_data,
+                    filetype="pdf",
+                ) as validation_doc:
+                    if not validation_doc.is_pdf or len(validation_doc) == 0:
+                        raise ValueError("O PDF escolhido não contém páginas.")
+                visual_width = float(selected_size)
+                visual_height = float(selected_size)
 
             page = self.doc.load_page(self.page_number)
             layout = _calculate_attachment_layout(
                 page,
                 canvas_x / self.zoom,
                 canvas_y / self.zoom,
-                selected_icon_size,
+                visual_width,
+                visual_height,
                 description,
                 bool(self.show_description.get()),
             )
-            displayed_icon_rect = pymupdf.Rect(layout.icon_rect)
-            pdf_icon_rect = displayed_icon_rect * page.derotation_matrix
-            pdf_icon_rect.normalize()
+            displayed_visual_rect = pymupdf.Rect(layout.icon_rect)
+            pdf_visual_rect = displayed_visual_rect * page.derotation_matrix
+            pdf_visual_rect.normalize()
             attachment_token = uuid.uuid4().hex
+            selected_icon = self.icon_name.get().strip()
 
             annotation = page.add_file_annot(
-                pdf_icon_rect.tl,
+                pdf_visual_rect.tl,
                 attachment_data,
                 attachment_path.name,
                 ufilename=attachment_path.name,
-                desc=description,
-                icon=self.icon_name.get(),
+                desc=description or None,
+                icon="Paperclip" if use_snapshot else selected_icon,
             )
             attachment_xref = annotation.xref
-            annotation.set_info(
-                title="Anexo PDF",
-                subject=f"{ATTACHMENT_SUBJECT_PREFIX}{attachment_token}",
-                content=description,
-            )
+            info_kwargs = {
+                "title": "Anexo PDF",
+                "subject": f"{ATTACHMENT_SUBJECT_PREFIX}{attachment_token}",
+            }
+            if description:
+                info_kwargs["content"] = description
+            annotation.set_info(**info_kwargs)
             annotation.update()
+            _set_attachment_description(self.doc, annotation, description)
 
-            _scale_file_attachment_appearance(
-                self.doc,
-                page,
-                annotation,
-                pdf_icon_rect,
-            )
+            if use_snapshot:
+                assert snapshot is not None
+                _set_file_attachment_snapshot_appearance(
+                    self.doc,
+                    page,
+                    annotation,
+                    pdf_visual_rect,
+                    snapshot,
+                )
+            else:
+                _scale_file_attachment_appearance(
+                    self.doc,
+                    page,
+                    annotation,
+                    pdf_visual_rect,
+                )
 
             # Consolida a aparência personalizada antes de criar outra anotação.
             page = self.doc.reload_page(page)
@@ -1685,12 +1972,14 @@ class PdfAttachmentEditor(tk.Tk):
 
             self._render_current_page()
             visible_text = (
-                " com a descrição visível"
-                if layout.label_rect is not None
-                else ""
+                " com a descrição visível" if layout.label_rect is not None else ""
             )
+            if use_snapshot:
+                representation = f"snapshot de {selected_size} px"
+            else:
+                representation = f"ícone {selected_icon} de {selected_size} pt"
             self._set_status(
-                f"Anexo incorporado com ícone de {selected_icon_size} pt{visible_text}: "
+                f"Anexo incorporado com {representation}{visible_text}: "
                 f"{attachment_path.name}."
             )
         except Exception as exc:
@@ -1728,8 +2017,8 @@ class PdfAttachmentEditor(tk.Tk):
 
         self.canvas.configure(cursor="hand2")
         self._set_status(
-            f"Duplo clique no ícone ou na descrição para abrir: "
-            f"{region.description} ({region.filename})"
+            f"Duplo clique no ícone, snapshot ou descrição para abrir: "
+            f"{_attachment_display_text(region.description, region.filename)}"
         )
 
     def _on_mouse_leave(self, _event: tk.Event) -> None:
