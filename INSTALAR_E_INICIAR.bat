@@ -1,43 +1,41 @@
 @echo off
-setlocal
-cd /d "%~dp0"
+setlocal EnableExtensions DisableDelayedExpansion
+pushd "%~dp0" || exit /b 1
+set "PYTHON=.venv\Scripts\python.exe"
+if exist "%PYTHON%" goto :dependencias
 
-set "PY_CMD="
-where py >nul 2>nul
-if not errorlevel 1 set "PY_CMD=py"
-
-if not defined PY_CMD (
-    where python >nul 2>nul
-    if not errorlevel 1 set "PY_CMD=python"
+echo A criar o ambiente Python local...
+py -3.14 -V >nul 2>nul
+if not errorlevel 1 (
+    py -3.14 -m venv .venv
+) else (
+    where py >nul 2>nul
+    if not errorlevel 1 (
+        py -3 -m venv .venv
+    ) else (
+        python -m venv .venv
+    )
 )
-
-if not defined PY_CMD (
-    echo.
-    echo Python nao foi encontrado.
-    echo Instale Python 3.10 ou superior e ative a opcao "Add Python to PATH".
-    echo.
-    pause
-    exit /b 1
-)
-
-if not exist ".venv\Scripts\python.exe" (
-    echo A criar o ambiente Python local...
-    %PY_CMD% -m venv .venv
-    if errorlevel 1 goto :erro
-)
-
-echo A verificar e instalar as dependencias...
-".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto :erro
 
-echo A iniciar o Editor e visualizador de anexos PDF v2.6...
-".venv\Scripts\python.exe" editor_anexos_pdf.py
+:dependencias
+"%PYTHON%" -c "import pymupdf, PIL.Image, PySide6.QtWidgets, PySide6.QtSvg, anexos.editor" >nul 2>nul
+if not errorlevel 1 goto :iniciar
+echo A instalar as dependencias...
+"%PYTHON%" -m pip --disable-pip-version-check install -r requirements.txt
 if errorlevel 1 goto :erro
+
+:iniciar
+if /i "%~1"=="--preparar" goto :fim
+"%PYTHON%" editor_anexos_pdf.py %*
+if errorlevel 1 goto :erro
+:fim
+popd
 exit /b 0
 
 :erro
 echo.
-echo Ocorreu um erro. Consulte as mensagens acima.
-echo.
+echo Verifique as mensagens acima. Recomendamos Python 3.14 x64.
+popd
 pause
 exit /b 1
