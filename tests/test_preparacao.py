@@ -66,6 +66,19 @@ class PreparacaoTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             preparar.prepare()
 
+    def test_partial_installation_is_detected_from_record(self):
+        with patch.object(preparar.metadata, "distribution") as distribution:
+            package = distribution.return_value
+            package.version = "1.0"
+            package.read_text.return_value = "modulo.py,,3\nmodulo.pyc,,\n"
+            package.locate_file.side_effect = lambda name: self.root / name
+            self.assertFalse(preparar.installed("exemplo-1.0-py3-none-any.whl"))
+            module = self.root / "modulo.py"
+            module.write_bytes(b"ab")
+            self.assertFalse(preparar.installed("exemplo-1.0-py3-none-any.whl"))
+            module.write_bytes(b"abc")
+            self.assertTrue(preparar.installed("exemplo-1.0-py3-none-any.whl"))
+
     def test_versions_match_windows_build(self):
         requirements = (
             (Path(__file__).resolve().parents[1] / "requirements-exe.txt")

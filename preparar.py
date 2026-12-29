@@ -1,5 +1,6 @@
 """Prepara apenas o ambiente local Windows criado por INSTALAR_E_INICIAR.bat."""
 
+import csv
 import hashlib
 import os
 import subprocess
@@ -43,15 +44,17 @@ def installed(filename):
     name, version, *_ = filename.split("-")
     try:
         package = metadata.distribution(name)
-        if package.version != version or not (files := package.files):
+        # A lista .files pode omitir precisamente os ficheiros que desapareceram.
+        record = package.read_text("RECORD")
+        if package.version != version or not record:
             return False
-        for entry in files:
-            if entry.suffix == ".pyc":
+        for path, _, expected_size in csv.reader(record.splitlines()):
+            if path.endswith(".pyc"):
                 continue
-            size = entry.locate().stat().st_size
-            if entry.size is not None and size != entry.size:
+            size = package.locate_file(path).stat().st_size
+            if expected_size and size != int(expected_size):
                 return False
-    except (metadata.PackageNotFoundError, OSError):
+    except (metadata.PackageNotFoundError, OSError, ValueError, csv.Error):
         return False
     return True
 
