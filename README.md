@@ -2,7 +2,7 @@
 
 Incorpore PDFs noutro PDF e abra os anexos diretamente na página. A aplicação funciona localmente, sem ligação à Internet nem leitor externo. As alterações são guardadas numa cópia.
 
-**[Transferir para Windows x64](https://github.com/jpedrodias/EditorAnexosPDF/releases/latest/download/EditorAnexosPDF.exe)** · [Novidades da versão 3.0](CHANGELOG.md) · [Releases e somas SHA-256](https://github.com/jpedrodias/EditorAnexosPDF/releases)
+**[Transferir para Windows x64](https://github.com/jpedrodias/EditorAnexosPDF/releases/latest/download/EditorAnexosPDF.exe)** · [Novidades da versão 3.0.1](CHANGELOG.md) · [Releases e somas SHA-256](https://github.com/jpedrodias/EditorAnexosPDF/releases)
 
 ![Editor com um roteiro pelo Porto, dois PDFs incorporados e o painel de opções da próxima inserção](docs/editor.png)
 
@@ -76,9 +76,17 @@ Para repor as predefinições, feche todas as janelas e mude o nome do ficheiro 
 
 ## Executar a partir do código
 
-A distribuição é testada em **Windows x64 com Python 3.14**. Para usar o código-fonte, extraia o projeto inteiro e execute `INSTALAR_E_INICIAR.bat`. O primeiro arranque cria `.venv` e instala as dependências. Depois dessa preparação, pode trabalhar offline.
+Em **Windows x64**, extraia o projeto para uma pasta com permissão de escrita e abra `INSTALAR_E_INICIAR.bat`. Pode usar o mesmo ficheiro em todos os arranques.
 
-Para preparar e iniciar manualmente em PowerShell, na raiz do projeto, use os comandos seguintes.
+- Se já houver um ambiente `.venv` funcional de uma versão anterior, o programa reutiliza-o.
+- Numa instalação nova, o arranque procura o Python 3.14 x64. Se faltar, transfere uma cópia portátil do NuGet. As bibliotecas em falta vêm do PyPI. O instalador verifica o SHA-256 de cada transferência antes de a utilizar.
+- A pasta `EditorAnexosPDF.bin`, junto ao ficheiro BAT, guarda o ambiente local, os pacotes para reparação e, se necessário, o Python portátil. Pode voltar a abrir a aplicação sem Internet. Se faltar uma biblioteca, o instalador tenta primeiro recuperá-la a partir da cópia local.
+
+As pastas `EditorAnexosPDF.bin` e `tmp` ficam fora do Git. O executável autónomo da release já inclui as bibliotecas e funciona offline desde o primeiro arranque.
+
+Para preparar os componentes sem abrir a janela, execute `.\INSTALAR_E_INICIAR.bat --preparar`. Se quiser repor o ambiente automático, feche o programa e mude o nome de `EditorAnexosPDF.bin`. O arranque seguinte poderá precisar de Internet. As preferências ficam no perfil do utilizador.
+
+Para desenvolver com um ambiente Python gerido manualmente, use os seguintes comandos em PowerShell na raiz do projeto.
 
 ```powershell
 py -3.14 -m venv .venv

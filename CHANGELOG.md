@@ -1,5 +1,11 @@
 # Histórico de versões
 
+## 3.0.1 · 29 de dezembro de 2026
+
+- O arranque pelo código-fonte em Windows x64 prepara automaticamente as bibliotecas e, se necessário, o Python portátil em `EditorAnexosPDF.bin`.
+- As transferências são verificadas por SHA-256. Os pacotes locais permitem reparar bibliotecas em falta sem repetir transferências.
+- O executável continua a funcionar sem Internet desde a primeira utilização.
+
 ## 3.0 · 29 de dezembro de 2026
 
 - Nova interface Qt para o editor e para os PDFs incorporados, com painel lateral recolhível, ícones vetoriais e ajuste à largura nas duas janelas.

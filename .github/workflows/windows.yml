@@ -25,5 +25,14 @@ jobs:
         run: python -m pip install -r requirements-exe.txt
       - name: Testar edição de PDFs e interface Qt
         run: python -m unittest discover -s tests -v
+      - name: Verificar arranque sem Python no PATH e repetição offline
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32"
+          .\INSTALAR_E_INICIAR.bat --autoteste
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:HTTPS_PROXY = 'http://127.0.0.1:1'
+          $env:NO_PROXY = ''
+          .\INSTALAR_E_INICIAR.bat --autoteste
       - name: Construir e testar o executável
         run: python construir.py

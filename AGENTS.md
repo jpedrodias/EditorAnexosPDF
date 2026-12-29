@@ -14,7 +14,14 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe editor_anexos_pdf.py
 ```
 
-Para desenvolvimento sem empacotamento, `requirements.txt` contém as dependências da aplicação. `INSTALAR_E_INICIAR.bat --preparar` cria o ambiente e instala os módulos em falta. Após alterações às versões, volte a executar o comando de instalação correspondente.
+Para desenvolvimento sem empacotamento, `requirements.txt` contém as dependências da aplicação. Após alterações às versões, volte a executar o comando de instalação correspondente.
+
+## Preparação automática a partir do código
+
+- `INSTALAR_E_INICIAR.bat --preparar` procura o ambiente gerido, uma instalação anterior funcional em `.venv` ou o Python 3.14 x64. Na ausência de um intérprete compatível, obtém o Python portátil do NuGet e valida o SHA-256 antes de extrair.
+- `preparar.py` verifica as bibliotecas em `EditorAnexosPDF.bin/ambiente`. Os pacotes necessários são verificados e conservados em `EditorAnexosPDF.bin/wheels` para permitir reparações offline. O pip só instala a partir destes ficheiros. O EXE continua autónomo.
+- Ao alterar as versões de distribuição, mantenha `PACKAGES` em `preparar.py` alinhado com `requirements-exe.txt`. Confirme os URLs e as somas no PyPI para Windows x64 e valide o arquivo do Python com o catálogo do NuGet antes de atualizar a soma no BAT.
+- Teste `.\INSTALAR_E_INICIAR.bat --autoteste` numa extração limpa e repita sem rede. Verifique a recuperação de uma biblioteca em falta num ambiente descartável. Nunca inclua `EditorAnexosPDF.bin/`, `.venv/` ou `tmp/` no Git nem nos ficheiros publicados.
 
 ## Onde alterar
 

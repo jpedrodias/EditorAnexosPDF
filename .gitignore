@@ -217,6 +217,7 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# Testes e capturas locais
+# Componentes do arranque, testes e capturas locais
+/EditorAnexosPDF.bin/
 /tmp/
 EditorAnexosPDF.ini
